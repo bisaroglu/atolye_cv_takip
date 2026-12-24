@@ -28,7 +28,7 @@ Uygulamanın iki kullanım şekli vardır:
 ## Mimari Özeti
 
 - **Kamera:** Telefon kamerası (HTTP/MJPEG, `/shot.jpg` veya RTSP akışı), USB webcam veya yerel video dosyası
-- **Alet tanıma:** Atölye fotoğraflarıyla eğitilmiş YOLO11s modeli (`models/mta_best.pt`, 46 sınıf)
+- **Alet tanıma:** İki aşama. `models/mta_best.pt` görüntüde aletin nerede olduğunu bulur, `models/mta_classifier.pt` yakın plandan 46 aletten hangisi olduğunu (veya alet olmadığını) söyler
 - **Pano takibi:** ArUco `DICT_4X4_50` + ORB homografi düzeltmesi, LAB CLAHE ışık normalizasyonu, SSIM + Canny kenar + HSV histogram ipuçları, el/engel örtülme koruması ve isteğe bağlı YOLO hibrit modu
 - **Durum Takibi & Kayıt:** Histerezis + debounce durum makinesi (`PRESENT`, `SUSPECT_MISSING`, `MISSING`, `SUSPECT_RETURNED`, `OCCLUDED`), Excel uyumlu UTF-8-SIG CSV (`events_YYYY-MM-DD.csv`), SQLite (`inventory.db`) ve Markdown/JSON gün sonu raporu
 - **Arayüz:** Koyu temalı masaüstü uygulaması (customtkinter). Canlı görüntü, tanınan alet kartı, dışarıdaki aletler, olay listesi, "Kontrol et" ve "Gün sonu özeti"
@@ -36,7 +36,7 @@ Uygulamanın iki kullanım şekli vardır:
 ```mermaid
 flowchart LR
     CAM["Kamera / Telefon / Video<br/>(src/camera.py)"] --> MODE{"Mod"}
-    MODE -->|"Elimdeki alet"| SCAN["YOLO11s, 46 sınıf<br/>(src/detectors/yolo_detector.py)"]
+    MODE -->|"Elimdeki alet"| SCAN["Alet nerede? Hangi alet?<br/>(src/detectors/yolo_detector.py)"]
     SCAN --> HAND["Oylama, arka plan, emin değilse sorma<br/>(src/handheld.py)"]
     MODE -->|"Pano"| ALIGN["ArUco + ORB hizalama<br/>(src/alignment.py)"]
     ALIGN --> DET["ROI / hibrit / YOLO algılayıcı<br/>(src/detectors/)"]
@@ -112,6 +112,7 @@ python scripts/prepare_mta_dataset.py --source-dir "D:\cekimler" --date 2026-12-
 python scripts/fetch_training_photos.py
 python scripts/build_yolo_training_set.py
 python scripts/train_yolo_local.py
+python scripts/train_tool_classifier.py
 
 # 1280x720 pano demo senaryosunu yeniden üret
 python scripts/generate_demo_scenario.py
@@ -179,15 +180,19 @@ atolye_cv_takip/
 │   └── detectors/
 │       ├── base.py                      # BaseDetector soyut sınıfı
 │       ├── roi_detector.py              # LAB CLAHE + SSIM + Canny + HSV çoklu ipucu
-│       ├── yolo_detector.py             # YOLO11 algılayıcı
+│       ├── yolo_detector.py             # Aletin yerini bulur, bölgelerle eşleştirir
+│       ├── tool_classifier.py           # Yakın plandan hangi alet olduğunu söyler
 │       └── hybrid_detector.py           # ROI + YOLO hibrit füzyon katmanı
 ├── models/
-│   └── mta_best.pt                      # Eğitilmiş model (46 sınıf)
+│   ├── mta_best.pt                      # "Alet nerede" modeli
+│   └── mta_classifier.pt                # "Hangi alet" modeli (46 alet + alet değil)
 ├── scripts/
 │   ├── prepare_mta_dataset.py           # Laplacian + dHash veri seti hazırlayıcı
 │   ├── fetch_training_photos.py         # Arka plan ve el fotoğraflarını indirir
 │   ├── build_yolo_training_set.py       # Aletleri ele ve odaya yerleştirerek eğitim seti üretir
-│   ├── train_yolo_local.py              # Modeli eğitir
+│   ├── train_yolo_local.py              # "Alet nerede" modelini eğitir
+│   ├── train_tool_classifier.py         # "Hangi alet" modelini eğitir
+│   ├── evaluate_recognition.py          # Gerçek fotoğraflarda başarıyı ölçer
 │   ├── generate_demo_scenario.py        # Pano demo videosu ve yer gerçeği üretici
 │   └── run_benchmark.py                 # Pano takibi benchmark aracı
 ├── data/
@@ -229,7 +234,7 @@ Bu sürümdeki özellik dalları: `feat/cv-engine`, `feat/stream-logger`, `feat/
 - **Aynı türden iki alet ayırt edilemez.** İki özdeş tornavida varsa ikisi de aynı satıra yazılır. Tek tek izlemek için alete işaret (ArUco/QR etiketi) gerekir.
 - Veri setinde aletlerin **elde tutulurken çekilmiş fotoğrafı yoktur**. Elde tutma görüntüleri yapay olarak üretilmiştir, canlı kamerada başarı bu yüzden daha düşük olabilir. En çok kazandıracak ek veri, her aletin elde çevrilerek çekilmiş 5-10 saniyelik videosudur.
 - Pano takibi sabit kamera açısı ve tutarlı ışık altında en kararlı sonucu verir. ROI modu yalnızca *var/yok* bilgisini izler.
-- Atölye fotoğrafları (`data/mta_dataset_raw/`) ve model (`models/mta_best.pt`) depoya dahildir, yani depo herkese açıksa herkes tarafından görülebilir. Kayıtlar (`data/logs/`) `.gitignore` kapsamındadır.
+- Atölye fotoğrafları (`data/mta_dataset_raw/`) ve modeller (`models/`) depoya dahildir, yani depo herkese açıksa herkes tarafından görülebilir. Kayıtlar (`data/logs/`) `.gitignore` kapsamındadır.
 
 ---
 

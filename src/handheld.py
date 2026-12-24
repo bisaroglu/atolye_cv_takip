@@ -22,7 +22,7 @@ from src.models import EventType, ItemEvent
 from src.tool_catalog import display_name
 
 Box = Tuple[int, int, int, int]  # x, y, w, h
-HAND_SCAN_CONF = 0.2  # weak guesses count as evidence too; the session decides what is certain
+HAND_SCAN_CONF = 0.05  # weak guesses count as evidence too; the session decides what is certain
 HAND_NOTE = "elde gösterildi"
 MANUAL_NOTE = "elde gösterildi, elle seçildi"
 

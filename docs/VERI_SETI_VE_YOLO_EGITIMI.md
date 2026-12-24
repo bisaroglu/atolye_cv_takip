@@ -1,6 +1,11 @@
 # Veri Seti ve YOLO Eğitimi Rehberi
 
-Kameraya gösterilen aleti tanıyan model `models/mta_best.pt` dosyasıdır. Bu belge modelin hangi verilerle eğitildiğini, nasıl ölçüldüğünü ve yeni alet ekleyince ne yapılacağını anlatır.
+Kameraya gösterilen alet iki aşamada tanınır:
+
+1. `models/mta_best.pt` görüntüde alet olup olmadığını ve **nerede** olduğunu bulur. Tek sınıflıdır.
+2. `models/mta_classifier.pt` bulunan yeri kameranın tam çözünürlüğünden keser ve **hangi alet** olduğunu söyler. 46 alet ve "alet değil" (el, yüz, eşya) olmak üzere 47 sınıfı vardır.
+
+Tek bir modelin 46 benzer aleti küçültülmüş tam kareden ayırt etmesi denendi ve çok daha kötü sonuç verdi. Bu belge modellerin hangi verilerle eğitildiğini, nasıl ölçüldüğünü ve yeni alet ekleyince ne yapılacağını anlatır.
 
 ---
 
@@ -15,20 +20,21 @@ Kameraya gösterilen aleti tanıyan model `models/mta_best.pt` dosyasıdır. Bu 
 
 Fotoğrafların hepsi tezgahta veya panoda duran aletleri gösterir, **elde tutulan alet fotoğrafı yoktur**. Yalnızca bu fotoğraflarla eğitilen bir model canlı kamerada elde tutulan aleti tanıyamaz. Bu yüzden eğitim seti kesilmiş aletlerden üretilir: alet rastgele bir odaya veya insan fotoğrafına, gerçek boyutuna uygun ölçekte yerleştirilir ve bir kısmı gerçek bir elle örtülür. Işık, açı, bulanıklık ve kamera gürültüsü de değiştirilir.
 
-> **Gizlilik:** `data/mta_dataset_raw/` ve `models/mta_best.pt` git deposuna dahildir. Depo herkese açıksa bu fotoğrafları herkes görebilir.
+> **Gizlilik:** `data/mta_dataset_raw/` klasörü ve modeller git deposuna dahildir. Depo herkese açıksa bu fotoğrafları herkes görebilir.
 
 ---
 
-## 2. Modeli Yeniden Eğitme
+## 2. Modelleri Yeniden Eğitme
 
 ```powershell
 python scripts/fetch_training_photos.py     # bir kez: arka plan ve el fotoğrafları, yaklaşık 550 MB
-python scripts/build_yolo_training_set.py   # 10.000 görüntü, data/mta_yolo_synth/ altına
-python scripts/train_yolo_local.py          # YOLO11s, 640 piksel; sonuç models/mta_best.pt
+python scripts/build_yolo_training_set.py   # 10.000 tam kare ve yaklaşık 29.000 yakın plan
+python scripts/train_yolo_local.py          # "alet nerede": models/mta_best.pt
+python scripts/train_tool_classifier.py     # "hangi alet": models/mta_classifier.pt
 ```
 
 - Ekran kartı varsa kendiliğinden kullanılır. Ekran kartı olmayan bir bilgisayarda eğitim saatler sürer. Bu durumda [`notebooks/MTA_YOLOv8_Training_Colab.ipynb`](../notebooks/MTA_YOLOv8_Training_Colab.ipynb) defteri aynı adımları Google Colab'in ücretsiz GPU'sunda çalıştırır.
-- Eski model `models/mta_best_old.pt` adıyla saklanır.
+- Eski bulucu model `models/mta_best_old.pt` adıyla saklanır.
 - Arka planlar COCO val2017, eller Ultralytics Hand Keypoints setinden gelir. Seçilen dosyaların listesi `configs/training_photos.json` içindedir. Bu fotoğraflar depoya eklenmez.
 
 ---
@@ -40,7 +46,8 @@ Modeli kendi gördüğü fotoğraflarla ölçmek yanıltıcıdır, sonuç nerede
 ```powershell
 python scripts/build_yolo_training_set.py --exclude img_89025 img_89042 vid_89057_f00630
 python scripts/train_yolo_local.py
-yolo detect val model=models/mta_best.pt data=configs/mta_yolo_data.yaml
+python scripts/train_tool_classifier.py
+python scripts/evaluate_recognition.py --only img_89025 img_89042 vid_89057_f00630
 ```
 
 <!-- @@EVAL@@ -->Ölçüm sürüyor.

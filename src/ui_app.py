@@ -734,7 +734,7 @@ class AtolyeTakipApp:
             frame, t, now = newest["frame"]  # type: ignore[misc]
             began = time.perf_counter()
             try:
-                found = detector.scan(frame, conf=HAND_SCAN_CONF)
+                found = detector.scan(frame, conf=HAND_SCAN_CONF, alternatives=True)
                 with self._lock:
                     if self._hand is None:
                         return

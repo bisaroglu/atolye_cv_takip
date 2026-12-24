@@ -130,7 +130,7 @@ stateDiagram-v2
 
 ## 6. "Elimdeki Alet" Modu (`src/handheld.py`)
 
-Bu modda pano, bölge ve hizalama yoktur. `YOLODetector.scan()` görüntüdeki aletleri düşük eşikle (`0.20`) listeler, kararı `HandheldSession` verir:
+Bu modda pano, bölge ve hizalama yoktur. `YOLODetector.scan()` her karede önce aletin yerini bulur (`mta_best.pt`, tek sınıf), sonra o bölgeyi tam çözünürlükten kesip hangi alet olduğunu olasılıklarıyla listeler (`mta_classifier.pt`, 46 alet + "alet değil"). Kararı `HandheldSession` verir:
 
 1. **Arka plan:** İlk 1.5 saniyede görünen aletler ve bir yerde 8 saniye kıpırdamadan duran aletler arka plandır, kayıt üretmez. Kamera kayarsa yerinde duran aletler yeni konumlarıyla yeniden öğrenilir.
 2. **Kanıt toplama:** Son 1.5 saniyedeki algılamalar sınıf bazında güven puanlarıyla toplanır. Kayıt için süre ≥ 1 sn, ortalama güven ≥ 0.55, kazanan sınıfın payı ≥ %75 ve karelerin en az %60'ında görülme şartı aranır.

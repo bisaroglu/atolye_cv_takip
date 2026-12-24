@@ -14,7 +14,8 @@ Inputs
   --hands                     closed hands: name.jpg, name_m.png (hand mask) and name.npy (box and keypoints)
                               (default: data/training_photos/hands)
 Output
-  data/mta_yolo_synth/images|labels/{train,val} for configs/mta_yolo_train.yaml
+  data/mta_yolo_synth/images|labels/{train,val}   whole frames for the "where is a tool" model
+  data/mta_yolo_synth/crops/{train,val}/<class>/  close-ups for the "which tool" model, plus `none`
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.detectors.tool_classifier import NONE_CLASS, crop_square
 from src.paths import read_image
 from src.tool_catalog import CLASS_NAMES, TOOLS
 
@@ -446,6 +448,50 @@ def make_scene(seed: int) -> Tuple[np.ndarray, List[Label]]:
     return _camera_effects(frame, rng), labels
 
 
+CLOSE_UP_SIZE = 248  # a little more than the model needs, so that training can shift and zoom
+
+
+def make_close_ups(seed: int) -> List[Tuple[np.ndarray, str]]:
+    """Close-ups of the tools in one random scene, and sometimes of a spot without any tool."""
+    assert _assets is not None
+    rng = random.Random(seed)
+    size = rng.choice(((640, 480), (640, 360), (640, 480), (480, 640), (960, 720)))
+    kind = rng.random()
+    labels: List[Label] = []
+    if kind < 0.10 and _assets.hands:
+        frame, labels = _scene_selfie(size, rng, with_tool=False)
+    elif kind < 0.25 and _assets.photos:
+        frame, labels = _scene_photo(size, rng)
+    elif kind < 0.50 and _assets.hands:
+        frame, labels = _scene_selfie(size, rng)
+    else:
+        frame, labels = _scene_room(size, rng)
+    frame = _camera_effects(frame, rng)
+    if len(labels) > 4:
+        labels = rng.sample(labels, 4)
+
+    out = []
+    for cls, x0, y0, x1, y1 in labels:
+        # The box of the first model is never exact: move and resize it a little
+        longer = max(x1 - x0, y1 - y0)
+        center = ((x0 + x1) / 2 + rng.gauss(0, 0.05) * longer, (y0 + y1) / 2 + rng.gauss(0, 0.05) * longer)
+        side = 1.15 * longer * math.exp(rng.uniform(-0.14, 0.26))
+        out.append((crop_square(frame, center, side, CLOSE_UP_SIZE), CLASS_NAMES[cls]))
+    if not labels or rng.random() < 0.07:
+        for _ in range(8):
+            side = math.exp(rng.uniform(math.log(60), math.log(min(size) * 0.9)))
+            cx, cy = rng.uniform(0.1, 0.9) * size[0], rng.uniform(0.1, 0.9) * size[1]
+            spot = (cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2)
+            if all(_shared(spot, label[1:]) < 0.06 * side * side for label in labels):
+                out.append((crop_square(frame, (cx, cy), side * 1.1, CLOSE_UP_SIZE), NONE_CLASS))
+                break
+    return out
+
+
+def _shared(a: Sequence[float], b: Sequence[float]) -> float:
+    return max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+
+
 # --- Writing ----------------------------------------------------------------
 
 
@@ -476,11 +522,25 @@ def _write_scene(job: Tuple[int, str, Path]) -> int:
     return len(labels)
 
 
+def _write_close_ups(job: Tuple[int, str, Path]) -> int:
+    seed, split, out_dir = job
+    crops = make_close_ups(seed)
+    for i, (crop, name) in enumerate(crops):
+        ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if not ok:
+            raise RuntimeError(f"Görüntü kodlanamadı: {seed}")
+        (out_dir / "crops" / split / name / f"c{seed:07d}_{i}.jpg").write_bytes(buf.tobytes())
+    return len(crops)
+
+
 def build(
     count: int, val_count: int, backgrounds: Optional[Path], hands: Optional[Path], out_dir: Path = SYNTH_DIR,
-    exclude: Sequence[str] = (), seed: int = 0, workers: int = 4,
+    exclude: Sequence[str] = (), seed: int = 0, workers: int = 4, crop_scenes: int = 0,
 ) -> int:
-    """Write `count` training and `val_count` validation scenes; returns the number of labelled tools."""
+    """Write `count` training and `val_count` validation frames and the close-ups of `crop_scenes` more scenes.
+
+    Returns the number of labelled tools in the frames.
+    """
     assets = collect_assets(backgrounds, hands, exclude)
     empty = [c for c, found in zip(CLASS_NAMES, assets.cutouts) if not found]
     if len(empty) == len(CLASS_NAMES):
@@ -490,16 +550,21 @@ def build(
     if not assets.hands or not assets.backgrounds:
         print("[UYARI] --hands ve --backgrounds verilmezse model elde tutulan aletlerde zayıf kalır.")
 
-    jobs = []
+    jobs, crop_jobs = [], []
     for split, n, first in (("train", count, seed * 1_000_000), ("val", val_count, seed * 1_000_000 + 900_000)):
         for kind in ("images", "labels"):
             folder = out_dir / kind / split
             shutil.rmtree(folder, ignore_errors=True)
             folder.mkdir(parents=True)
         jobs += [(first + i, split, out_dir) for i in range(n)]
+        shutil.rmtree(out_dir / "crops" / split, ignore_errors=True)
+        for name in (*CLASS_NAMES, NONE_CLASS):
+            (out_dir / "crops" / split / name).mkdir(parents=True)
+        crop_jobs += [(first + 500_000 + i, split, out_dir) for i in range(crop_scenes * n // max(1, count))]
     with ProcessPoolExecutor(workers, initializer=_init_worker, initargs=(assets,)) as pool:
         total = sum(pool.map(_write_scene, jobs, chunksize=32))
-    print(f"[OK] {count} eğitim + {val_count} doğrulama görüntüsü, {total} etiket: {out_dir}")
+        close_ups = sum(pool.map(_write_close_ups, crop_jobs, chunksize=32))
+    print(f"[OK] {count} eğitim + {val_count} doğrulama görüntüsü, {total} etiket, {close_ups} yakın plan: {out_dir}")
     return total
 
 
@@ -507,6 +572,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="YOLO eğitim setini hazırla")
     ap.add_argument("--count", type=int, default=10000, help="Üretilecek eğitim görüntüsü sayısı")
     ap.add_argument("--val-count", type=int, default=400)
+    ap.add_argument("--crop-scenes", type=int, default=24000, help="Yakın plan üretilecek sahne sayısı")
     ap.add_argument("--backgrounds", type=Path, default=PHOTOS_DIR / "backgrounds", help="İnsan ve oda fotoğrafları klasörü")
     ap.add_argument("--hands", type=Path, default=PHOTOS_DIR / "hands", help="Kapalı el fotoğrafları, maskeleri ve anahtar noktaları")
     ap.add_argument("--exclude", nargs="*", default=[], help="Test için ayrılan fotoğrafların adları (başlangıcı yeterli)")
@@ -516,7 +582,7 @@ def main() -> None:
     for folder in (args.backgrounds, args.hands):
         if not folder.is_dir():
             raise SystemExit(f"[HATA] Klasör bulunamadı: {folder}. Önce scripts/fetch_training_photos.py çalıştırın.")
-    build(args.count, args.val_count, args.backgrounds, args.hands, exclude=args.exclude, seed=args.seed, workers=args.workers)
+    build(args.count, args.val_count, args.backgrounds, args.hands, exclude=args.exclude, seed=args.seed, workers=args.workers, crop_scenes=args.crop_scenes)
 
 
 if __name__ == "__main__":

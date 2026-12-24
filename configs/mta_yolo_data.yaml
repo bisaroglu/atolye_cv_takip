@@ -1,6 +1,6 @@
 # Gerçek atölye fotoğrafları (91 fotoğraf, 46 çeşit malzeme, 315 kutu).
-# Modelin gerçek fotoğraflardaki başarısını ölçmek için kullanılır:
-#   yolo detect val model=models/mta_best.pt data=configs/mta_yolo_data.yaml
+# Tanımanın gerçek fotoğraflardaki başarısını ölçmek için kullanılır:
+#   python scripts/evaluate_recognition.py
 # "path" yazılmadığında Ultralytics yolları bu dosyanın klasörüne (configs/) göre çözer.
 # Sınıf listesinin kaynağı src/tool_catalog.py dosyasıdır; sıra modelle aynı kalmalıdır.
 train: ../data/mta_dataset_raw/images/train

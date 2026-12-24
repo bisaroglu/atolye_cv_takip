@@ -1,4 +1,8 @@
-"""Ultralytics YOLOv8/YOLO11 object detector mapped onto calibrated workshop zones."""
+"""YOLO tool recognition, for the whole frame (`scan`) or mapped onto calibrated zones (`detect`).
+
+The shipped models work in two stages: models/mta_best.pt finds tools of any kind and
+models/mta_classifier.pt names them. A single YOLO model that knows several classes also works.
+"""
 
 from __future__ import annotations
 
@@ -15,9 +19,14 @@ os.environ.setdefault(
 import numpy as np
 
 from src.detectors.base import BaseDetector
+from src.detectors.tool_classifier import NONE_CLASS, ToolClassifier
 from src.models import DetectionResult, ZoneSpec
 from src.paths import resolve_path
 from src.tool_catalog import display_name
+
+CLASSIFIER_FILE = "mta_classifier.pt"  # next to the detector weights
+FINDER_CONF = 0.25  # how sure the first stage has to be that there is a tool at all
+MAX_TOOLS = 12  # boxes per frame that get classified
 
 
 def _compute_iou_and_containment(
@@ -66,6 +75,7 @@ class YOLODetector(BaseDetector):
         self.last_raw_detections: List[Dict[str, Any]] = []
         self._model: Any = None
         self._class_names: Dict[int, str] = {}
+        self._classifier: Optional[ToolClassifier] = None
 
         self._load_model()
 
@@ -85,39 +95,56 @@ class YOLODetector(BaseDetector):
             self._class_names = {int(k): str(v) for k, v in names.items()}
         elif isinstance(names, (list, tuple)):
             self._class_names = {idx: str(v) for idx, v in enumerate(names)}
+        if len(self._class_names) == 1:
+            self._classifier = ToolClassifier(self.weights_path.with_name(CLASSIFIER_FILE))
+            known = [n for n in self._classifier.class_names if n != NONE_CLASS]
+            self._class_names = dict(enumerate(known))
 
     def set_reference(self, ref_bgr: np.ndarray, zones: List[ZoneSpec]) -> None:
         """Update active zones (YOLO does not require a pixel reference template)."""
         self.zones = list(zones)
 
-    def scan(self, frame_bgr: np.ndarray, conf: Optional[float] = None) -> List[Dict[str, Any]]:
+    def scan(
+        self, frame_bgr: np.ndarray, conf: Optional[float] = None, alternatives: bool = False
+    ) -> List[Dict[str, Any]]:
         """Every tool visible anywhere in the frame, most certain first.
 
-        Each entry has bbox (x, y, w, h), class_id, class_name, display_name and conf.
+        Each entry has bbox (x, y, w, h), class_id, class_name, display_name and conf. With
+        `alternatives`, a box that could be more than one tool is listed once for each of them.
         """
         if frame_bgr is None or frame_bgr.size == 0:
             raise ValueError("Input frame cannot be None or empty.")
         if self._model is None:
             self._load_model()
+        min_conf = self.conf_thresh if conf is None else conf
 
         found: List[Dict[str, Any]] = []
-        preds = self._model.predict(frame_bgr, conf=self.conf_thresh if conf is None else conf, verbose=False)
+        first_stage = FINDER_CONF if self._classifier else min_conf
+        preds = self._model.predict(frame_bgr, conf=first_stage, max_det=MAX_TOOLS if self._classifier else 100, verbose=False)
         boxes = getattr(preds[0], "boxes", None) if preds else None
         if boxes is not None and len(boxes) > 0:
-            for xyxy, conf_val, cls_val in zip(
-                boxes.xyxy.cpu().numpy(), boxes.conf.cpu().numpy(), boxes.cls.cpu().numpy()
-            ):
-                x1, y1, x2, y2 = (float(v) for v in xyxy)
-                cls_name = self._class_names.get(int(cls_val), str(int(cls_val)))
-                found.append(
-                    {
-                        "bbox": (int(round(x1)), int(round(y1)), max(1, int(round(x2 - x1))), max(1, int(round(y2 - y1)))),
-                        "class_id": int(cls_val),
-                        "class_name": cls_name,
-                        "display_name": display_name(cls_name),
-                        "conf": float(conf_val),
-                    }
-                )
+            corners = boxes.xyxy.cpu().numpy()
+            rects = [(float(x1), float(y1), float(x2 - x1), float(y2 - y1)) for x1, y1, x2, y2 in corners]
+            if self._classifier is None:
+                named = zip(rects, [[(int(c), float(p))] for c, p in zip(boxes.cls.cpu().numpy(), boxes.conf.cpu().numpy())])
+            else:
+                scores = self._classifier.classify(frame_bgr, rects)[:, : len(self._class_names)]
+                keep = 3 if alternatives else 1
+                named = zip(rects, [[(int(i), float(row[i])) for i in np.argsort(-row)[:keep]] for row in scores])
+            for (x, y, w, h), guesses in named:
+                for class_id, score in guesses:
+                    if score < min_conf:
+                        continue
+                    name = self._class_names.get(class_id, str(class_id))
+                    found.append(
+                        {
+                            "bbox": (int(round(x)), int(round(y)), max(1, int(round(w))), max(1, int(round(h)))),
+                            "class_id": class_id,
+                            "class_name": name,
+                            "display_name": display_name(name),
+                            "conf": score,
+                        }
+                    )
         found.sort(key=lambda item: item["conf"], reverse=True)
         self.last_raw_detections = found
         return found

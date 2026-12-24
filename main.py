@@ -313,7 +313,7 @@ def _run_hand_pipeline(
             if not ok or frame is None:
                 break
             now = datetime.fromtimestamp(base.timestamp() + float(ts_sec))
-            for event in session.update(detector.scan(frame, conf=HAND_SCAN_CONF), float(ts_sec), now):
+            for event in session.update(detector.scan(frame, conf=HAND_SCAN_CONF, alternatives=True), float(ts_sec), now):
                 logger.log_events([event])
                 events.append(event)
                 print(f"  {event.timestamp:%H:%M:%S}  {EVENT_STYLE[event.event_type][1]:<11} {event.item_name}")

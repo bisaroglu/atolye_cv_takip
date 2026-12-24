@@ -1,7 +1,9 @@
-"""Train the tool model on the set made by scripts/build_yolo_training_set.py.
+"""Train the "where is a tool" model on the frames made by scripts/build_yolo_training_set.py.
 
-    python scripts/train_yolo_local.py                                  # from COCO-pretrained YOLO11s
+    python scripts/train_yolo_local.py                                  # from COCO weights
     python scripts/train_yolo_local.py --base models/mta_best.pt --epochs 2 --lr 0.0001   # continue
+
+It finds tools of any kind as one class; models/mta_classifier.pt then tells which tool it is.
 
 Uses the GPU when there is one. On a CPU with bfloat16 support (AVX512-BF16 / AMX) the forward pass
 runs in bfloat16, which makes an epoch about 3.5 times shorter.
@@ -93,6 +95,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         nbs=args.batch,
         device=0 if on_gpu else "cpu",
         workers=args.workers,
+        single_cls=True,
         optimizer="AdamW",
         lr0=args.lr,
         lrf=0.03,
@@ -122,7 +125,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         shutil.copy2(OUT_WEIGHTS, OUT_WEIGHTS.with_name("mta_best_old.pt"))
     shutil.copy2(last, OUT_WEIGHTS)
     print(f"[OK] {OUT_WEIGHTS} ({OUT_WEIGHTS.stat().st_size / 1e6:.1f} MB)")
-    print("Check it on the real photos: yolo detect val model=models/mta_best.pt data=configs/mta_yolo_data.yaml")
+    print("Next: python scripts/train_tool_classifier.py, then python scripts/evaluate_recognition.py")
     return 0
 
 
