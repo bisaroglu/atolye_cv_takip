@@ -15,9 +15,6 @@ env/
 # Ultralytics / YOLO local config & cache
 .ultralytics/
 
-# Raw dataset frames (keep repo lightweight & private)
-data/mta_dataset_raw/
-
 # Runtime logs & generated snapshots
 data/logs/*.csv
 data/logs/*.db
