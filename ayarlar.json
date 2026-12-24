@@ -1,0 +1,6 @@
+{
+  "kamera": "http://192.168.1.20:8080/video",
+  "bekleme_sn": 2.0,
+  "uyari_sn": 20,
+  "en_cok_fark": 0.75
+}

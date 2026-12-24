@@ -1,11 +1,15 @@
-﻿__pycache__/
+__pycache__/
 *.pyc
 .venv/
 venv/
 *.csv
+!envanter.csv
 *.db
 *.sqlite3
 *.mp4
+!ornek/ornek.mp4
 *.avi
 *.pt
 *.onnx
+kayitlar/
+/pano/
