@@ -1,7 +1,7 @@
 """Train the "where is a tool" model on the frames made by scripts/build_yolo_training_set.py.
 
     python scripts/train_yolo_local.py                                  # from COCO weights
-    python scripts/train_yolo_local.py --base models/mta_best.pt --epochs 2 --lr 0.0001   # continue
+    python scripts/train_yolo_local.py --base models/mta_best.pt --epochs 1 --lr 0.0002   # continue
 
 It finds tools of any kind as one class; models/mta_classifier.pt then tells which tool it is.
 
@@ -69,11 +69,11 @@ def _cpu_has_bf16() -> bool:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base", default="yolo11s.pt", help="weights to start from")
-    parser.add_argument("--epochs", type=int, default=4)
-    parser.add_argument("--lr", type=float, default=0.00025)
-    parser.add_argument("--imgsz", type=int, default=640)
+    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--lr", type=float, default=0.0005)
+    parser.add_argument("--imgsz", type=int, default=512)
     parser.add_argument("--batch", type=int, default=16)
-    parser.add_argument("--freeze", type=int, default=5, help="number of first layers kept as they are")
+    parser.add_argument("--freeze", type=int, default=10, help="number of first layers kept as they are")
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args(argv)
 

@@ -46,7 +46,7 @@ class HandSettings:
     put_down_sec: float = 8.0  # lying still for this long: treated as background
     settle_sec: float = 2.5  # a background tool lying still in a new place becomes background again
     min_conf: float = 0.55  # average confidence needed to log
-    min_share: float = 0.75  # share of the evidence the winning tool needs
+    min_share: float = 0.8  # share of the evidence the winning tool needs
     min_hits: int = 4
     min_hit_ratio: float = 0.6
 

@@ -11,6 +11,7 @@ import numpy as np
 
 from src.detectors import YOLODetector
 from src.detectors.tool_classifier import crop_square
+from src.detectors.yolo_detector import _without_repeats
 from src.handheld import HAND_SCAN_CONF, HandheldSession
 from src.models import EventType
 from src.paths import PROJECT_ROOT, read_image
@@ -30,6 +31,13 @@ class CropTests(unittest.TestCase):
         self.assertTrue((corner[:100, :100] == 114).all())
         self.assertTrue((corner[125:, 125:] < 5).all())
         self.assertTrue((crop_square(image, (-500, -500), 50, 64) == 114).all())
+
+
+class RepeatTests(unittest.TestCase):
+    def test_nested_boxes_of_one_tool_count_once(self) -> None:
+        whole, part, other = (100, 100, 200, 100), (110, 110, 80, 80), (400, 100, 200, 100)
+        self.assertEqual(sorted(_without_repeats([whole, part, other], [3, 3, 3], [0.9, 0.7, 0.8])), [0, 2])
+        self.assertEqual(sorted(_without_repeats([whole, part], [3, 4], [0.9, 0.7])), [0, 1])
 
 
 @unittest.skipIf(importlib.util.find_spec("ultralytics") is None, "ultralytics kurulu değil")

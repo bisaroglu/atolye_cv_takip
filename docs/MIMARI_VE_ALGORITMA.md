@@ -133,7 +133,7 @@ stateDiagram-v2
 Bu modda pano, bölge ve hizalama yoktur. `YOLODetector.scan()` her karede önce aletin yerini bulur (`mta_best.pt`, tek sınıf), sonra o bölgeyi tam çözünürlükten kesip hangi alet olduğunu olasılıklarıyla listeler (`mta_classifier.pt`, 46 alet + "alet değil"). Kararı `HandheldSession` verir:
 
 1. **Arka plan:** İlk 1.5 saniyede görünen aletler ve bir yerde 8 saniye kıpırdamadan duran aletler arka plandır, kayıt üretmez. Kamera kayarsa yerinde duran aletler yeni konumlarıyla yeniden öğrenilir.
-2. **Kanıt toplama:** Son 1.5 saniyedeki algılamalar sınıf bazında güven puanlarıyla toplanır. Kayıt için süre ≥ 1 sn, ortalama güven ≥ 0.55, kazanan sınıfın payı ≥ %75 ve karelerin en az %60'ında görülme şartı aranır.
+2. **Kanıt toplama:** Son 1.5 saniyedeki algılamalar sınıf bazında güven puanlarıyla toplanır. Kayıt için süre ≥ 1 sn, ortalama güven ≥ 0.55, kazanan sınıfın payı ≥ %80 ve karelerin en az %60'ında görülme şartı aranır.
 3. **Emin değilse sorma:** 2.5 saniyede bu şartlar sağlanmazsa en güçlü adaylar kullanıcıya sorulur, kendiliğinden kayıt düşülmez.
 4. **Kayıt:** Alet dışarıda değilse `ALINDI`, dışarıdaysa `GERI_KONDU` olayı yazılır. Dışarıdaki aletler SQLite kaydından okunur, bu yüzden uygulama kapanıp açılınca da hatırlanır.
 5. **Tekrar koruması:** Aynı alet 5 saniyeden kısa süre kaybolup dönerse aynı gösterim sayılır.

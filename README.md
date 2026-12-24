@@ -122,7 +122,23 @@ python scripts/generate_demo_scenario.py
 
 ## Alet Tanıma Başarısı
 
-<!-- @@RESULTS@@ -->Ölçüm sürüyor.
+Model kendi gördüğü fotoğraflarla ölçülürse sonuç yanıltıcı derecede iyi çıkar. Bu yüzden 91 fotoğrafın 25'i ve onlardan kesilen aletler ayrıldı, model kalan 66 fotoğrafla eğitildi ve **hiç görmediği** 25 fotoğrafla sınandı:
+
+| Sınav | Sonuç |
+| :--- | :--- |
+| Aleti eline alma (104 gösterim, 35 alet) | **84 doğru kayıt (%81)**, 1 yanlış kayıt, 12 kez "Emin değilim" sorusu (10'unda doğru alet seçenekler arasında), 7 kez aleti görmedi |
+| Eli boş gösterme (56 gösterim) | 55'inde kayıt düşmedi, 1 yanlış kayıt |
+| Dağınık tezgah fotoğrafları (25 fotoğraf, 90 alet) | Aletlerin %71'i bulundu, bulunanların %95'i doğru adlandırıldı |
+
+Kayıt düştüğünde 86 kaydın 84'ü doğruydu (%98). Uygulama emin olamadığında yanlış yazmak yerine sorar.
+
+**Sınırlar:**
+
+- Veri setinde elde tutulan alet fotoğrafı yoktur. "Eline alma" sahneleri, ayrılan fotoğraflardan kesilen aletlerin başka el ve oda fotoğraflarına yerleştirilmesiyle üretildi. Gerçek kameradaki sonuç farklı olabilir.
+- Şu 11 alet yalnızca tek bir fotoğraftan temiz kesilebildi, bu yüzden "eline alma" sınavına giremediler: Düz Burun Pense, Makas, Maket Bıçağı, Çekiç, Bosch Sıcak Hava Tabancası, DeWalt Zımpara, Bosch Takım Kutusu, Baret, Lehim Pompası, Kesim Matı, Hassas Tornavida Seti. Modelde yer alırlar ama başarıları bilinmiyor.
+- En çok karışanlar: Yan Keski (Düz Burun Pense ve Kargaburun ile), Hantek Osiloskop (güç kaynağı ile) ve Lehim Dumanı Emici (Parça Kutusu ile).
+
+Depodaki model, aynı yöntemle bu sefer 91 fotoğrafın **tamamıyla** eğitildi. Bu fotoğraflardaki 315 aletin %95'ini buluyor ve bulduklarının %99'unu doğru adlandırıyor, 46 çeşidin hiçbiri dışarıda kalmıyor. Model bu fotoğrafları gördüğü için bu sayı başarı ölçüsü değil, veri setinin tamamının öğrenildiğinin kontrolüdür. Yeni fotoğraf veya kısa video eklendikçe başarı artar, en değerlisi aletin elde tutulduğu 5-10 saniyelik çekimlerdir. Ayrıntılar: [docs/VERI_SETI_VE_YOLO_EGITIMI.md](docs/VERI_SETI_VE_YOLO_EGITIMI.md).
 
 ---
 

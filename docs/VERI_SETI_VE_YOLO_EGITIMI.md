@@ -28,7 +28,7 @@ Fotoğrafların hepsi tezgahta veya panoda duran aletleri gösterir, **elde tutu
 
 ```powershell
 python scripts/fetch_training_photos.py     # bir kez: arka plan ve el fotoğrafları, yaklaşık 550 MB
-python scripts/build_yolo_training_set.py   # 10.000 tam kare ve yaklaşık 29.000 yakın plan
+python scripts/build_yolo_training_set.py   # 10.000 tam kare ve yaklaşık 30.000 yakın plan
 python scripts/train_yolo_local.py          # "alet nerede": models/mta_best.pt
 python scripts/train_tool_classifier.py     # "hangi alet": models/mta_classifier.pt
 ```
@@ -50,7 +50,25 @@ python scripts/train_tool_classifier.py
 python scripts/evaluate_recognition.py --only img_89025 img_89042 vid_89057_f00630
 ```
 
-<!-- @@EVAL@@ -->Ölçüm sürüyor.
+Bu depodaki yöntem 25 fotoğraf ayrılarak ölçüldü. Sonuçlar ve sınırları [README](../README.md#alet-tanıma-başarısı) içindedir. Ayrılan fotoğraflar:
+
+```text
+img_89025 img_89027 img_89033 img_89036 img_89037 img_89040 img_89042 img_89045
+vid_89057_f00070 vid_89057_f00490 vid_89057_f00560 vid_89057_f00630 vid_89057_f00980
+vid_89057_f01260 vid_89057_f01540 vid_89057_f01680 vid_89057_f02030 vid_89057_f02450
+vid_89057_f02800 vid_89057_f02870 vid_89057_f03150 vid_89058_f00048 vid_89058_f00144
+vid_89059_f00072 vid_89059_f00144
+```
+
+"Eline alma" sınavında her gösterim 9 saniyelik bir sahnedir (saniyede 6 kare, 640×360): el, ayrılan fotoğraftan kesilen aletle kadraja girer, 5 saniye kalır ve çıkar. Tanıma ve kayıt kuralları uygulamadaki kodun aynısıdır. 104 gösterimin 52'si kayıt eşiklerini (`HandSettings`) seçerken görüldü, kalan 52'si seçimden sonra üretildi: ilk yarıda 43 doğru ve 0 yanlış, ikinci yarıda 41 doğru ve 1 yanlış kayıt.
+
+Ölçümden sonra modeller 91 fotoğrafın tamamıyla eğitilmeye devam etti. Depodaki dosyalar bu son hâlidir:
+
+```powershell
+python scripts/build_yolo_training_set.py --seed 3
+python scripts/train_yolo_local.py --base models/mta_best.pt --epochs 1 --lr 0.0002
+python scripts/train_tool_classifier.py --base models/mta_classifier.pt --epochs 2 --lr 0.00025
+```
 
 ---
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # CRITICAL: redirect Ultralytics config/cache inside workspace BEFORE importing ultralytics
 os.environ.setdefault(
@@ -25,7 +25,9 @@ from src.paths import resolve_path
 from src.tool_catalog import display_name
 
 CLASSIFIER_FILE = "mta_classifier.pt"  # next to the detector weights
-FINDER_CONF = 0.25  # how sure the first stage has to be that there is a tool at all
+# How sure the first stage has to be that there is a tool at all. Low on purpose: the classifier
+# throws out what is not a tool, but it can never bring back a tool that was not found.
+FINDER_CONF = 0.1
 MAX_TOOLS = 12  # boxes per frame that get classified
 
 
@@ -54,6 +56,20 @@ def _compute_iou_and_containment(
     area_b = max(1e-6, (bx2 - bx) * (by2 - by))
     union = max(1e-6, area_a + area_b - inter)
     return float(inter / union), float(inter / area_a)
+
+
+def _without_repeats(boxes: Sequence[Tuple[float, float, float, float]], names: Sequence[int], scores: Sequence[float]) -> List[int]:
+    """Indices to keep when several boxes, one inside the other, show the same tool."""
+    kept: List[int] = []
+    for i in sorted(range(len(boxes)), key=lambda k: -scores[k]):
+        repeated = any(
+            names[i] == names[j]
+            and max(_compute_iou_and_containment(boxes[i], boxes[j])[1], _compute_iou_and_containment(boxes[j], boxes[i])[1]) >= 0.7
+            for j in kept
+        )
+        if not repeated:
+            kept.append(i)
+    return kept
 
 
 class YOLODetector(BaseDetector):
@@ -130,7 +146,9 @@ class YOLODetector(BaseDetector):
             else:
                 scores = self._classifier.classify(frame_bgr, rects)[:, : len(self._class_names)]
                 keep = 3 if alternatives else 1
-                named = zip(rects, [[(int(i), float(row[i])) for i in np.argsort(-row)[:keep]] for row in scores])
+                best = scores.argmax(1)
+                unique = _without_repeats(rects, best, scores.max(1))
+                named = [(rects[k], [(int(i), float(scores[k][i])) for i in np.argsort(-scores[k])[:keep]]) for k in unique]
             for (x, y, w, h), guesses in named:
                 for class_id, score in guesses:
                     if score < min_conf:
