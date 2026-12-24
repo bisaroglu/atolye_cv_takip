@@ -24,6 +24,13 @@ data/logs/*.md
 # Trained model weights (place locally or download from Colab/Drive)
 models/*.pt
 models/*.onnx
+!models/mta_best.pt
+
+# Synthetic YOLO training data & Ultralytics runs
+data/mta_yolo_synth/
+runs/
+*.pt
+!models/mta_best.pt
 
 # Temporary / OS files
 *.tmp

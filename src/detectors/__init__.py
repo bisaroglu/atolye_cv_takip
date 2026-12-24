@@ -28,7 +28,7 @@ def create_detector(
     ref_bgr: Optional[np.ndarray] = None,
     yolo_weights: Optional[str] = None,
 ) -> BaseDetector:
-    """Instantiate a detector by mode name ('roi', 'yolo', 'hybrid', 'absdiff')."""
+    """Instantiate a detector by mode name ('roi', 'yolo', 'yolo_free', 'hybrid', 'absdiff')."""
     norm_mode = (mode or "roi").strip().lower()
     weights = yolo_weights or "models/mta_best.pt"
 
@@ -39,7 +39,13 @@ def create_detector(
         return ROIDetector(zones=zones, ref_bgr=ref_bgr, ablation_absdiff_only=True)
 
     if norm_mode == "yolo":
-        det = YOLODetector(weights_path=weights, zones=zones)
+        det = YOLODetector(weights_path=weights, zones=zones, free_placement=False)
+        if ref_bgr is not None:
+            det.set_reference(ref_bgr, zones)
+        return det
+
+    if norm_mode == "yolo_free":
+        det = YOLODetector(weights_path=weights, zones=zones, free_placement=True)
         if ref_bgr is not None:
             det.set_reference(ref_bgr, zones)
         return det
@@ -48,11 +54,11 @@ def create_detector(
         roi_det = ROIDetector(zones=zones, ref_bgr=ref_bgr, ablation_absdiff_only=False)
         yolo_det: Optional[YOLODetector] = None
         if Path(weights).is_file():
-            yolo_det = YOLODetector(weights_path=weights, zones=zones)
+            yolo_det = YOLODetector(weights_path=weights, zones=zones, free_placement=False)
             if ref_bgr is not None:
                 yolo_det.set_reference(ref_bgr, zones)
         return HybridDetector(roi_detector=roi_det, yolo_detector=yolo_det, roi_weight=0.6)
 
     raise ValueError(
-        f"Unsupported detector mode: {mode!r}. Expected one of: 'roi', 'yolo', 'hybrid', 'absdiff'."
+        f"Unsupported detector mode: {mode!r}. Expected one of: 'roi', 'yolo', 'yolo_free', 'hybrid', 'absdiff'."
     )

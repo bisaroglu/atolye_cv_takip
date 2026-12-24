@@ -307,7 +307,7 @@ class TestHybridAndYOLODetector(unittest.TestCase):
         # create_detector fabrika modları
         det_roi = create_detector("roi", self.zones, ref_bgr=self.ref_bgr)
         det_abs = create_detector("absdiff", self.zones, ref_bgr=self.ref_bgr)
-        det_hyb = create_detector("hybrid", self.zones, ref_bgr=self.ref_bgr, yolo_weights=None)
+        det_hyb = create_detector("hybrid", self.zones, ref_bgr=self.ref_bgr, yolo_weights="models/_nonexistent_fallback_test.pt")
         self.assertGreater(det_roi.detect(self.ref_bgr)["dewalt_matkap"].present_score, 0.80)
         self.assertGreater(det_abs.detect(self.ref_bgr)["dewalt_matkap"].present_score, 0.80)
         self.assertGreater(det_hyb.detect(self.ref_bgr)["dewalt_matkap"].present_score, 0.80)
@@ -325,6 +325,26 @@ class TestHybridAndYOLODetector(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             yolo_det = YOLODetector(weights_path=missing_weights, zones=self.zones)
             yolo_det.detect(self.ref_bgr)
+
+    def test_yolo_free_loads_custom_model_and_detects_mta_tools(self) -> None:
+        weights = PROJECT_ROOT / "models" / "mta_best.pt"
+        ref_path = PROJECT_ROOT / "data" / "demo" / "mta_reference.png"
+        if not weights.is_file() or not ref_path.is_file():
+            self.skipTest("models/mta_best.pt or demo reference image not available yet")
+
+        from src.config import load_zones
+
+        zones, _ = load_zones(PROJECT_ROOT / "configs" / "demo_zones.json")
+        det = create_detector("yolo_free", zones=zones, yolo_weights=str(weights))
+        ref_bgr = cv2.imread(str(ref_path))
+        self.assertIsNotNone(ref_bgr)
+
+        results = det.detect(ref_bgr)
+        self.assertTrue(hasattr(det, "last_raw_detections"))
+        self.assertGreaterEqual(len(det.last_raw_detections), 3)
+        detected_present = [k for k, v in results.items() if v.is_present_raw]
+        self.assertGreaterEqual(len(detected_present), 3)
+        self.assertEqual(next(iter(results.values())).method, "yolo_free")
 
 
 if __name__ == "__main__":

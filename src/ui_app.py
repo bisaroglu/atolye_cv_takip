@@ -273,7 +273,21 @@ class AtolyeTakipApp:
         self._make_btn(toolbar, "Webcam", self._use_webcam, bg=SURFACE, active_bg="#334155").pack(side="left", padx=3)
         self._make_btn(toolbar, "IP / RTSP", self._choose_ip_stream, bg=SURFACE, active_bg="#334155").pack(side="left", padx=3)
 
-        tk.Frame(toolbar, bg=BORDER, width=1, height=26).pack(side="left", padx=8)
+        tk.Frame(toolbar, bg=BORDER, width=1, height=26).pack(side="left", padx=6)
+
+        self.mode_var = tk.StringVar(value=self.config.detector_mode)
+        mode_combo = ttk.Combobox(
+            toolbar,
+            textvariable=self.mode_var,
+            values=("yolo_free", "roi", "hybrid", "yolo"),
+            state="readonly",
+            width=10,
+            font=("Segoe UI", 9, "bold"),
+        )
+        mode_combo.pack(side="left", padx=3)
+        mode_combo.bind("<<ComboboxSelected>>", self._on_mode_changed)
+
+        tk.Frame(toolbar, bg=BORDER, width=1, height=26).pack(side="left", padx=6)
 
         self.btn_toggle = self._make_btn(
             toolbar, "Başlat", self.toggle_monitoring, bg=EMERALD, fg="#0F172A", active_bg="#059669", padx=14
@@ -486,6 +500,8 @@ class AtolyeTakipApp:
         with self._lock:
             self._latest_statuses = self.tracker.get_all_statuses()
         self.sb_mode.configure(text=f"Dedektör: {self.config.detector_mode.upper()}")
+        if hasattr(self, "mode_var"):
+            self.mode_var.set(self.config.detector_mode)
         self.sb_source.configure(text=f"Kaynak: {_source_display(self.config.source)}")
 
     def _load_initial_events(self) -> None:
@@ -520,10 +536,24 @@ class AtolyeTakipApp:
         else:
             self.start_monitoring()
 
+    def _on_mode_changed(self, _event=None) -> None:
+        new_mode = self.mode_var.get().strip().lower()
+        if not new_mode or new_mode == self.config.detector_mode:
+            return
+        was_running = self._running
+        if was_running:
+            self.stop_monitoring()
+        self.config.detector_mode = new_mode
+        self._load_pipeline_assets()
+        self._render_initial_preview()
+        if was_running:
+            self.start_monitoring()
+
     def start_monitoring(self) -> None:
         if self._running:
             return
-        if not self.zones:
+        is_free = self.config.detector_mode == "yolo_free"
+        if not self.zones and not is_free:
             messagebox.showwarning(
                 "Bölge Tanımlı Değil",
                 "İzlemeyi başlatmadan önce lütfen Kalibrasyon aracıyla bölgeleri tanımlayın.",
@@ -614,19 +644,23 @@ class AtolyeTakipApp:
             was_aligned = False
             align_method = "none"
 
-            if self.ref_bgr is not None:
+            if self.ref_bgr is not None and self.config.detector_mode != "yolo_free":
                 try:
                     aligned_frame, was_aligned, align_method = self.aligner.align(frame_bgr)
                 except Exception:
                     aligned_frame, was_aligned, align_method = frame_bgr, False, "error"
+            elif self.config.detector_mode == "yolo_free":
+                align_method = "free"
 
             detections: Dict[str, DetectionResult] = {}
+            raw_dets = None
             statuses: Dict[str, TrackedItemStatus] = {}
             events: List[ItemEvent] = []
 
             if self.detector is not None and self.tracker is not None:
                 try:
                     detections = self.detector.detect(aligned_frame)
+                    raw_dets = getattr(self.detector, "last_raw_detections", None)
                     stats = stream.get_stats()
                     if stats.is_file:
                         now_arg: Union[datetime, float] = datetime.fromtimestamp(
@@ -654,6 +688,7 @@ class AtolyeTakipApp:
                 aligned=was_aligned,
                 align_method=align_method,
                 now=datetime.now(),
+                raw_detections=raw_dets,
             )
 
             with self._lock:

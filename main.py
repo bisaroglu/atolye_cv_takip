@@ -138,7 +138,9 @@ def _run_pipeline(
         use_aruco=bool(use_aruco and meta.get("aruco_enabled", True)),
         use_orb_fallback=True,
     )
-    aligner.set_reference(ref_bgr)
+    use_aligner = mode != "yolo_free"
+    if use_aligner:
+        aligner.set_reference(ref_bgr)
 
     detector = create_detector(
         mode=mode,
@@ -183,8 +185,12 @@ def _run_pipeline(
                 break
 
             t_f = time.perf_counter()
-            aligned_frame, was_aligned, align_method = aligner.align(frame_bgr)
+            if use_aligner:
+                aligned_frame, was_aligned, align_method = aligner.align(frame_bgr)
+            else:
+                aligned_frame, was_aligned, align_method = frame_bgr, False, "free"
             detections = detector.detect(aligned_frame)
+            raw_dets = getattr(detector, "last_raw_detections", None)
             statuses, events = tracker.update(detections, now=float(ts_sec))
 
             if events:
@@ -204,6 +210,7 @@ def _run_pipeline(
                 aligned=was_aligned,
                 align_method=align_method,
                 now=now_dt,
+                raw_detections=raw_dets,
             )
             last_rendered = rendered
 
@@ -407,13 +414,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_gui.add_argument("--source", default=None, help="Video, webcam indeksi veya IP/RTSP URL")
     p_gui.add_argument("--zones", default=None, help="Bölge JSON dosyası")
     p_gui.add_argument("--reference", default=None, help="Referans görüntü yolu")
-    p_gui.add_argument("--mode", choices=["roi", "hybrid", "yolo", "absdiff"], default=None)
+    p_gui.add_argument("--mode", choices=["roi", "hybrid", "yolo", "yolo_free", "absdiff"], default=None)
     p_gui.add_argument("--auto-start", action="store_true", help="Açılışta izlemeyi otomatik başlat")
 
     # demo
     p_demo = sub.add_parser("demo", help="Hazır TÜBİTAK MTA demo senaryosunu çalıştır")
     p_demo.add_argument("--headless", action="store_true", help="Penceresiz deterministik mod")
-    p_demo.add_argument("--mode", choices=["roi", "hybrid", "yolo", "absdiff"], default="roi")
+    p_demo.add_argument("--mode", choices=["roi", "hybrid", "yolo", "yolo_free", "absdiff"], default="roi")
     p_demo.add_argument("--no-aruco", action="store_true")
     p_demo.add_argument("--max-frames", type=int, default=None)
     p_demo.add_argument("--output-video", default=None, help="İşaretlenmiş çıktı MP4 yolu")
@@ -425,7 +432,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--source", required=True, help="Video yolu, webcam (0) veya HTTP/RTSP URL")
     p_run.add_argument("--zones", default="configs/demo_zones.json")
     p_run.add_argument("--reference", default="data/demo/mta_reference.png")
-    p_run.add_argument("--mode", choices=["roi", "hybrid", "yolo", "absdiff"], default="roi")
+    p_run.add_argument("--mode", choices=["roi", "hybrid", "yolo", "yolo_free", "absdiff"], default="roi")
     p_run.add_argument("--yolo-weights", default="models/mta_best.pt")
     p_run.add_argument("--no-aruco", action="store_true")
     p_run.add_argument("--no-display", action="store_true")

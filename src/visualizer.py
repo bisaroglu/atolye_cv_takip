@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -122,6 +122,7 @@ class FrameVisualizer:
         aligned: bool = False,
         align_method: str = "",
         now: Optional[datetime] = None,
+        raw_detections: Optional[List[Dict[str, Any]]] = None,
     ) -> np.ndarray:
         """Annotate a BGR frame with HUD bar, zone boxes, badges, and debounce bars."""
         if frame_bgr is None or frame_bgr.size == 0:
@@ -351,6 +352,63 @@ class FrameVisualizer:
                     [(cx + cross, cy - cross), (cx - cross, cy + cross)],
                     fill=(255, 255, 255, 245),
                     width=max(2, int(round(3 * scale))),
+                )
+
+        # Draw live YOLO free-placement raw bounding boxes anywhere in the frame
+        if raw_detections:
+            live_color = (56, 189, 248)  # Sky Cyan for live free-placement detections
+            for det_info in raw_detections:
+                bbox = det_info.get("bbox")
+                if not bbox or len(bbox) != 4:
+                    continue
+                rx_b, ry_b, rw_b, rh_b = (int(v) for v in bbox)
+                x1 = max(2, min(w - 3, rx_b))
+                y1 = max(hud_h + 2, min(h - 3, ry_b))
+                x2 = max(x1 + 4, min(w - 2, rx_b + rw_b))
+                y2 = max(y1 + 4, min(h - 2, ry_b + rh_b))
+
+                disp_name = str(det_info.get("display_name") or det_info.get("class_name") or "Nesne")
+                conf_pct = int(round(max(0.0, min(1.0, float(det_info.get("conf", 0.0)))) * 100))
+                live_tag = f"{disp_name} {conf_pct}%"
+
+                draw.rounded_rectangle(
+                    [x1, y1, x2, y2],
+                    radius=max(4, int(round(6 * scale))),
+                    fill=(*live_color, 20),
+                    outline=(*live_color, 225),
+                    width=max(2, int(round(2.0 * scale))),
+                )
+                _draw_corner_brackets(
+                    draw,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    color=(*COLOR_PRESENT, 245),
+                    length=int(round(16 * scale)),
+                    width=max(2, int(round(3 * scale))),
+                )
+
+                ltw, lth = _text_size(draw, live_tag, font_label)
+                lpad_x = int(round(8 * scale))
+                ltag_h = lth + int(round(8 * scale))
+                ltag_w = ltw + lpad_x * 2
+                ltx1 = x1
+                lty1 = y2 + 4 if (y2 + 4 + ltag_h < h - 2) else max(hud_h + 4, y1 - ltag_h - 4)
+                if ltx1 + ltag_w > w - 4:
+                    ltx1 = max(4, w - 4 - ltag_w)
+                draw.rounded_rectangle(
+                    [ltx1, lty1, min(w - 4, ltx1 + ltag_w), min(h - 2, lty1 + ltag_h)],
+                    radius=max(4, int(round(5 * scale))),
+                    fill=(12, 74, 110, 232),
+                    outline=(*live_color, 235),
+                    width=1,
+                )
+                draw.text(
+                    (ltx1 + lpad_x, lty1 + (ltag_h - lth) // 2 - 1),
+                    live_tag,
+                    font=font_label,
+                    fill=(*COLOR_TEXT, 255),
                 )
 
         # Draw top translucent HUD bar
