@@ -1,0 +1,131 @@
+# Mimari ve Algoritma
+
+Bu belge, **Atölye CV Takip** sisteminin uçtan uca görüntü işleme hattını, durum makinesini ve saf OpenCV / NumPy ile geliştirilen çoklu ipucu (multi-cue) algoritmalarının matematiksel temellerini açıklar.
+
+---
+
+## 1. Uçtan Uca İşlem Hattı
+
+```mermaid
+flowchart TD
+    IN["Kare Girişi<br/>(Video / USB Webcam / HTTP MJPEG / /shot.jpg / RTSP)"] --> AL["BoardAligner<br/>1) ArUco DICT_4X4_50 (ID 0,1,2,3)<br/>2) ORB + RANSAC Homografi Yedeği"]
+    AL --> PAD["ROI Çıkarımı<br/>(İç paylı, sınır kırpmalı)"]
+    PAD --> MOT["Hareket / Örtülme Kontrolü<br/>(Ardışık gri kare mutlak farkı)"]
+    PAD --> CLAHE["LAB Renk Uzayı + CLAHE<br/>(clipLimit=2.0, tileGridSize=8x8)"]
+    CLAHE --> SSIM["SSIM Benzerliği<br/>(ağırlık: 0.50)"]
+    CLAHE --> EDGE["Canny Kenar Örtüşmesi<br/>(ağırlık: 0.25)"]
+    PAD --> HSV["HSV (H-S) Histogram Korelasyonu<br/>(ağırlık: 0.25)"]
+    SSIM --> FUSE["ROI Birleşik Skor<br/>present_score ∈ [0, 1]"]
+    EDGE --> FUSE
+    HSV --> FUSE
+    FUSE --> HYB{"Hibrit Mod?<br/>(YOLO mevcut mu?)"}
+    HYB -->|"Evet"| YF["ROI + YOLO Füzyonu<br/>(w_roi=0.6, w_yolo=0.4)"]
+    HYB -->|"Hayır"| TRK["InventoryTracker<br/>Histerezis + Debounce + Engel Duraklatma"]
+    YF --> TRK
+    MOT --> TRK
+    TRK --> OUT1["Türkçe HUD Çizici (PIL)"]
+    TRK --> OUT2["UTF-8-SIG CSV + SQLite + Markdown Rapor"]
+```
+
+---
+
+## 2. Perspektif ve Sarsıntı Düzeltme (`src/alignment.py`)
+
+Sabit kamera montajında bile tezgah titreşimi, telefon tripodu dokunuşları veya hafif kaymalar ROI kutularının kaymasına neden olabilir. `BoardAligner` iki kademeli koruma uygular:
+
+1. **ArUco `DICT_4X4_50` İşaretçi Hizalaması:** Pano köşelerine yerleştirilen ID `0` (sol üst), `1` (sağ üst), `2` (sağ alt) ve `3` (sol alt) işaretçilerin merkezleri referans karedeki köşe konumlarıyla eşleştirilir. 4 işaretçi de algılandığında `cv2.getPerspectiveTransform` / `cv2.findHomography` ile homografi matrisi $H \in \mathbb{R}^{3\times3}$ hesaplanır ve gelen kare `cv2.warpPerspective` ile referans koordinat sistemine geri taşınır.
+2. **ORB + RANSAC Yedek Hizalama:** Bir veya daha fazla işaretçi geçici olarak kapatılırsa, ORB anahtar noktaları `BFMatcher` (Hamming mesafesi) ve Lowe oran testi ile eşleştirilir; `RANSAC` ile aykırı değerler elenir. Aşırı ölçek/kesme (degenerate homography) bozulmalarını engellemek için determinant ve köşe projeksiyon kontrolleri yapılır; güvenlik kontrolü geçmezse ham kare bozulmadan bırakılır.
+
+---
+
+## 3. Çoklu İpucu ROI Algılama (`src/detectors/roi_detector.py`)
+
+Yalnızca ham piksel farkı (`absdiff`) kullanmak ışık değişimlerinde yüksek yanlış alarm üretir. Sistem bunun yerine üç tamamlayıcı ipucu ve bir hareket koruması kullanır:
+
+### 3.1 Aydınlatma Normalizasyonu (LAB + CLAHE)
+Referans ($R$) ve anlık ($I$) ROI yamaları BGR'den CIE LAB uzayına dönüştürülür. Renk bilgisini ($a, b$) bozmadan yalnızca parlaklık kanalına ($L$) yerel kontrast eşitleme uygulanır:
+- `clipLimit = 2.0`, `tileGridSize = (8, 8)`
+- Bu adım ±%12–25 arası ortam ışığı dalgalanmalarının skor üzerindeki etkisini belirgin şekilde bastırır.
+
+### 3.2 Yapısal Benzerlik Endeksi (SSIM — Saf OpenCV)
+Harici `skimage` bağımlılığı olmadan `cv2.GaussianBlur` ile Gauss penceresi üzerinde yerel ortalama ($\mu$), varyans ($\sigma^2$) ve kovaryans ($\sigma_{xy}$) hesaplanır:
+
+$$\mathrm{SSIM}(x, y) = \frac{(2\mu_x\mu_y + C_1)(2\sigma_{xy} + C_2)}{(\mu_x^2 + \mu_y^2 + C_1)(\sigma_x^2 + \sigma_y^2 + C_2)}$$
+
+Burada $C_1 = (0.01 \cdot 255)^2$ ve $C_2 = (0.03 \cdot 255)^2$'dir. Çıktı $[0, 1]$ aralığına kırpılarak `ssim` alt skoru elde edilir.
+
+### 3.3 Canny Kenar Yapısal Örtüşmesi (`edge`)
+Delikli pano veya düz tezgah yüzeyinden bir alet alındığında yüksek frekanslı kenar geometrisi büyük ölçüde kaybolur. CLAHE uygulanmış gri ROI'ler üzerinde Canny kenar haritaları ($E_R, E_I$) çıkarılır; küçük kaymalara karşı hafif dilatasyon sonrasında yapısal örtüşme / Dice benzerliği ölçülür:
+
+$$S_{\mathrm{edge}} = \frac{2 |E_R \cap E_I|}{|E_R| + |E_I| + \varepsilon}$$
+
+### 3.4 HSV Renk Histogram Korelasyonu (`hsv`)
+Aletlerin ayırt edici gövde/sap renklerini (ör. İzeltaş sarı-kırmızı, DeWalt sarı-siyah, multimetre turuncu) yakalamak için yalnızca ton ($H$) ve doygunluk ($S$) kanallarının 2B histogramı normalize edilir ve Pearson korelasyonu (`cv2.HISTCMP_CORREL`) $[0, 1]$ aralığına eşlenir:
+
+$$S_{\mathrm{hsv}} = \mathrm{clip}\left(\frac{\mathrm{corr}(H_R, H_I) + 1}{2},\ 0,\ 1\right)$$
+
+### 3.5 Ağırlıklı Füzyon Skoru
+Varsayılan ağırlıklarla ($\mathbf{w} = (0.50, 0.25, 0.25)$):
+
+$$\mathrm{present\_score} = 0.50 \cdot \mathrm{SSIM} + 0.25 \cdot S_{\mathrm{edge}} + 0.25 \cdot S_{\mathrm{hsv}}$$
+
+Karşılaştırmalı ablasyon deneyleri için `ablation_absdiff_only=True` (`--mode absdiff`) bayrağı naive mutlak piksel farkı skorunu döndürür.
+
+### 3.6 Hareket / El Örtülme Koruması (`occluded`)
+Ardışık iki gri ROI karesi arasındaki ortalama mutlak fark:
+
+$$m_t = \frac{1}{N} \sum_{p} |G_t(p) - G_{t-1}(p)|$$
+
+Eğer $m_t > \mathrm{motion\_thresh}$ (varsayılan `26.0`) ise bölge geçici olarak `occluded=True` işaretlenir. Bu mekanizma aletin önünden hızlıca geçen el, kol veya gölge sırasında yanlış "alındı" alarmı verilmesini engeller.
+
+---
+
+## 4. YOLO ve Hibrit Füzyon (`yolo_detector.py`, `hybrid_detector.py`)
+
+`detector_mode` değeri `yolo` veya `hybrid` seçildiğinde ve `models/mta_best.pt` mevcutsa:
+- `YOLODetector`, `ultralytics` kütüphanesini içe aktarmadan önce `YOLO_CONFIG_DIR` değişkenini depo içi `.ultralytics/` klasörüne yönlendirir.
+- Algılanan sınırlayıcı kutular IoU ve beklenen sınıf/adet (`yolo_class`, `expected_count`) kriterleriyle her `ZoneSpec` bölgesine eşlenir.
+- `HybridDetector`, hem ROI hem YOLO skorunu birleştirir:
+
+$$S_{\mathrm{hybrid}} = w_{\mathrm{roi}} \cdot S_{\mathrm{roi}} + (1 - w_{\mathrm{roi}}) \cdot S_{\mathrm{yolo}} \quad (w_{\mathrm{roi}} = 0.60)$$
+
+- Ağırlık dosyası bulunmadığında veya `yolo_detector=None` verildiğinde sistem kesintiye uğramadan ROI moduna geri döner.
+
+---
+
+## 5. Durum Makinesi, Histerezis ve Debounce (`src/tracker.py`)
+
+Anlık gürültü veya tek karelik parlamalar yerine kararlı olay kaydı üretmek için iki eşikli **histerezis** (`low_thresh=0.48`, `high_thresh=0.60`) ve zaman tabanlı **debounce** (`missing_confirm_sec=3.0s`, `return_confirm_sec=2.0s`) uygulanır.
+
+```mermaid
+stateDiagram-v2
+    [*] --> PRESENT
+    PRESENT --> SUSPECT_MISSING : score < low_thresh
+    SUSPECT_MISSING --> PRESENT : score >= high_thresh (veya reset)
+    SUSPECT_MISSING --> MISSING : sure >= missing_confirm_sec\n[Event: ALINDI]
+
+    MISSING --> SUSPECT_RETURNED : score >= high_thresh
+    SUSPECT_RETURNED --> MISSING : score < low_thresh
+    SUSPECT_RETURNED --> PRESENT : sure >= return_confirm_sec\n[Event: GERI_KONDU]
+
+    PRESENT --> OCCLUDED : occluded == True
+    SUSPECT_MISSING --> OCCLUDED : occluded == True (sayac duraklar)
+    MISSING --> OCCLUDED : occluded == True
+    SUSPECT_RETURNED --> OCCLUDED : occluded == True (sayac duraklar)
+    OCCLUDED --> PRESENT : occluded == False (onceki onayli durum)
+    OCCLUDED --> MISSING : occluded == False (onceki onayli durum)
+```
+
+### Temel Tasarım İlkeleri
+- **Ölü Bant (Histerezis):** `low_thresh <= score < high_thresh` bandında mevcut onaylı durum korunur; sınır etrafındaki titreşimler sürekli durum değiştirmez.
+- **Örtülme Duraklatması:** `occluded=True` iken kullanıcı arayüzünde `OCCLUDED` ("EL/ENGEL") etiketi gösterilir ancak arkadaki onaylı durum ve kayıp sayacı yanlış `ALINDI` olayı üretmeyecek şekilde korunur.
+- **Deterministik Video Zamanı:** `InventoryTracker.update(detections, now)` hem `datetime` hem de kayan nokta saniye (`frame_idx / fps`) kabul eder; böylece demo ve test çalıştırmaları CPU hızından bağımsız, tekrar üretilebilir sonuç verir.
+- **Süre Muhasebesi:** Her `GERI_KONDU` olayında kapanan eksiklik aralığı `duration_sec` olarak kaydedilir ve `total_missing_sec` içine çift sayım olmadan eklenir.
+
+---
+
+## 6. Kayıt ve Raporlama (`src/logger.py`)
+
+- **CSV:** `data/logs/events_YYYY-MM-DD.csv` dosyası **UTF-8-SIG** (BOM'lu) kodlamayla yazılır; Microsoft Excel Türkçe karakterleri (`ğ, ü, ş, ı, ö, ç, İ`) doğrudan doğru açar.
+- **SQLite:** `data/logs/inventory.db` içinde parametreli sorgularla `events` ve `check_snapshots` tablolarına yazılır.
+- **Gün Sonu Özeti:** `daily_summary_YYYY-MM-DD.md` ve eşlik eden JSON raporu toplam malzeme, anlık eksik, alınan/geri konan olay sayısı, ortalama eksik süresi ve en çok kullanılan ekipmanları özetler.

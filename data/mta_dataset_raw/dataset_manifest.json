@@ -1,0 +1,983 @@
+{
+  "generated_at": "2026-12-24T13:41:33",
+  "date_filter": "2026-12-24",
+  "source_dir": "C:\\Users\\Behzat\\Downloads\\Mobile Devices",
+  "params": {
+    "max_dim": 1280,
+    "photo_blur_thresh": 30.0,
+    "video_blur_thresh": 45.0,
+    "video_interval_sec": 1.2,
+    "dhash_dist": 6,
+    "train_ratio": 0.8,
+    "seed": 42
+  },
+  "summary": {
+    "total_images": 91,
+    "train_count": 73,
+    "val_count": 18,
+    "photos": {
+      "total": 33,
+      "dropped_blur": 0,
+      "dropped_dup": 0,
+      "kept": 33
+    },
+    "videos": [
+      {
+        "file": "89057.mp4",
+        "fps": 58.38,
+        "total_frames": 4826,
+        "duration_sec": 82.67,
+        "sampled": 46,
+        "dropped_blur": 1,
+        "dropped_dup": 0,
+        "kept": 45
+      },
+      {
+        "file": "89058.mp4",
+        "fps": 40.05,
+        "total_frames": 420,
+        "duration_sec": 10.49,
+        "sampled": 9,
+        "dropped_blur": 0,
+        "dropped_dup": 0,
+        "kept": 9
+      },
+      {
+        "file": "89059.mp4",
+        "fps": 30.0,
+        "total_frames": 225,
+        "duration_sec": 7.5,
+        "sampled": 7,
+        "dropped_blur": 3,
+        "dropped_dup": 0,
+        "kept": 4
+      }
+    ],
+    "catalog_path": "C:\\Users\\Behzat\\Desktop\\atolye_cv_takip\\assets\\mta_tools_catalog.jpg",
+    "catalog_size_bytes": 162789,
+    "catalog_items_used": [
+      "89023.jpg",
+      "89026.jpg",
+      "89033.jpg",
+      "89035.jpg",
+      "89038.jpg",
+      "89043.jpg",
+      "89045.jpg",
+      "89046.jpg",
+      "89049.jpg",
+      "89055.jpg"
+    ]
+  },
+  "files": [
+    {
+      "file": "vid_89057_f01750_0300.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 459.98
+    },
+    {
+      "file": "img_89033.jpg",
+      "split": "train",
+      "origin": "89033.jpg",
+      "size": [
+        1280,
+        960
+      ],
+      "sharpness": 212.47
+    },
+    {
+      "file": "vid_89057_f00630_0108.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 452.82
+    },
+    {
+      "file": "img_89024.jpg",
+      "split": "train",
+      "origin": "89024.jpg",
+      "size": [
+        1280,
+        960
+      ],
+      "sharpness": 49.83
+    },
+    {
+      "file": "vid_89057_f02870_0492.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 146.48
+    },
+    {
+      "file": "vid_89057_f02380_0408.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 315.08
+    },
+    {
+      "file": "img_89039.jpg",
+      "split": "train",
+      "origin": "89039.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 709.3
+    },
+    {
+      "file": "img_89050.jpg",
+      "split": "train",
+      "origin": "89050.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 437.67
+    },
+    {
+      "file": "vid_89057_f00490_0084.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 471.95
+    },
+    {
+      "file": "img_89056.jpg",
+      "split": "train",
+      "origin": "89056.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 850.05
+    },
+    {
+      "file": "vid_89057_f00840_0144.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 218.83
+    },
+    {
+      "file": "vid_89057_f00980_0168.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 90.87
+    },
+    {
+      "file": "vid_89057_f02450_0420.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 147.8
+    },
+    {
+      "file": "img_89043.jpg",
+      "split": "train",
+      "origin": "89043.jpg",
+      "size": [
+        1280,
+        960
+      ],
+      "sharpness": 1121.19
+    },
+    {
+      "file": "vid_89057_f01820_0312.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 123.26
+    },
+    {
+      "file": "vid_89057_f01540_0264.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 565.56
+    },
+    {
+      "file": "vid_89057_f02030_0348.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 198.4
+    },
+    {
+      "file": "vid_89057_f02660_0456.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 94.19
+    },
+    {
+      "file": "vid_89057_f01260_0216.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 268.1
+    },
+    {
+      "file": "vid_89057_f01610_0276.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 81.25
+    },
+    {
+      "file": "vid_89057_f01120_0192.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 129.65
+    },
+    {
+      "file": "vid_89058_f00384_0096.jpg",
+      "split": "train",
+      "origin": "89058.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 841.47
+    },
+    {
+      "file": "vid_89057_f03080_0528.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 249.21
+    },
+    {
+      "file": "vid_89057_f02100_0360.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 433.27
+    },
+    {
+      "file": "vid_89057_f00000_0000.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 714.97
+    },
+    {
+      "file": "img_89031.jpg",
+      "split": "train",
+      "origin": "89031.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 366.51
+    },
+    {
+      "file": "vid_89057_f00280_0048.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 592.91
+    },
+    {
+      "file": "vid_89057_f02800_0480.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 125.79
+    },
+    {
+      "file": "img_89054.jpg",
+      "split": "train",
+      "origin": "89054.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 610.18
+    },
+    {
+      "file": "vid_89057_f00700_0120.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 483.51
+    },
+    {
+      "file": "vid_89057_f01960_0336.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 241.69
+    },
+    {
+      "file": "vid_89057_f00560_0096.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 186.08
+    },
+    {
+      "file": "vid_89057_f00420_0072.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 352.11
+    },
+    {
+      "file": "vid_89059_f00144_0048.jpg",
+      "split": "train",
+      "origin": "89059.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 110.36
+    },
+    {
+      "file": "vid_89057_f00910_0156.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 223.99
+    },
+    {
+      "file": "vid_89058_f00000_0000.jpg",
+      "split": "train",
+      "origin": "89058.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 275.07
+    },
+    {
+      "file": "img_89036.jpg",
+      "split": "train",
+      "origin": "89036.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 154.4
+    },
+    {
+      "file": "vid_89057_f00210_0036.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 874.59
+    },
+    {
+      "file": "img_89047.jpg",
+      "split": "train",
+      "origin": "89047.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 614.97
+    },
+    {
+      "file": "img_89042.jpg",
+      "split": "train",
+      "origin": "89042.jpg",
+      "size": [
+        1280,
+        960
+      ],
+      "sharpness": 303.55
+    },
+    {
+      "file": "vid_89057_f02240_0384.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 682.34
+    },
+    {
+      "file": "vid_89057_f02520_0432.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 282.23
+    },
+    {
+      "file": "vid_89057_f01330_0228.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 58.63
+    },
+    {
+      "file": "img_89030.jpg",
+      "split": "train",
+      "origin": "89030.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 289.96
+    },
+    {
+      "file": "vid_89057_f00070_0012.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 560.39
+    },
+    {
+      "file": "vid_89057_f02940_0504.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 242.49
+    },
+    {
+      "file": "img_89025.jpg",
+      "split": "train",
+      "origin": "89025.jpg",
+      "size": [
+        1280,
+        960
+      ],
+      "sharpness": 49.09
+    },
+    {
+      "file": "img_89040.jpg",
+      "split": "train",
+      "origin": "89040.jpg",
+      "size": [
+        1280,
+        960
+      ],
+      "sharpness": 266.51
+    },
+    {
+      "file": "vid_89057_f00350_0060.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 380.05
+    },
+    {
+      "file": "vid_89057_f01190_0204.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 231.09
+    },
+    {
+      "file": "img_89046.jpg",
+      "split": "train",
+      "origin": "89046.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 355.12
+    },
+    {
+      "file": "vid_89058_f00048_0012.jpg",
+      "split": "train",
+      "origin": "89058.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 148.11
+    },
+    {
+      "file": "img_89048.jpg",
+      "split": "train",
+      "origin": "89048.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 543.98
+    },
+    {
+      "file": "img_89028.jpg",
+      "split": "train",
+      "origin": "89028.jpg",
+      "size": [
+        1280,
+        960
+      ],
+      "sharpness": 583.11
+    },
+    {
+      "file": "img_89029.jpg",
+      "split": "train",
+      "origin": "89029.jpg",
+      "size": [
+        1280,
+        960
+      ],
+      "sharpness": 638.49
+    },
+    {
+      "file": "vid_89057_f01890_0324.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 707.57
+    },
+    {
+      "file": "vid_89057_f01050_0180.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 81.55
+    },
+    {
+      "file": "vid_89058_f00240_0060.jpg",
+      "split": "train",
+      "origin": "89058.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 543.04
+    },
+    {
+      "file": "img_89032.jpg",
+      "split": "train",
+      "origin": "89032.jpg",
+      "size": [
+        1280,
+        960
+      ],
+      "sharpness": 313.0
+    },
+    {
+      "file": "vid_89058_f00288_0072.jpg",
+      "split": "train",
+      "origin": "89058.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 196.69
+    },
+    {
+      "file": "img_89045.jpg",
+      "split": "train",
+      "origin": "89045.jpg",
+      "size": [
+        1280,
+        960
+      ],
+      "sharpness": 72.6
+    },
+    {
+      "file": "vid_89058_f00096_0024.jpg",
+      "split": "train",
+      "origin": "89058.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 168.55
+    },
+    {
+      "file": "vid_89057_f00770_0132.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 66.22
+    },
+    {
+      "file": "img_89044.jpg",
+      "split": "train",
+      "origin": "89044.jpg",
+      "size": [
+        1280,
+        960
+      ],
+      "sharpness": 1590.06
+    },
+    {
+      "file": "img_89023.jpg",
+      "split": "train",
+      "origin": "89023.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 78.04
+    },
+    {
+      "file": "vid_89059_f00036_0012.jpg",
+      "split": "train",
+      "origin": "89059.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 82.13
+    },
+    {
+      "file": "vid_89057_f01680_0288.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 99.62
+    },
+    {
+      "file": "vid_89058_f00336_0084.jpg",
+      "split": "train",
+      "origin": "89058.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 354.92
+    },
+    {
+      "file": "vid_89057_f01400_0240.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 197.69
+    },
+    {
+      "file": "vid_89058_f00192_0048.jpg",
+      "split": "train",
+      "origin": "89058.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 175.06
+    },
+    {
+      "file": "img_89049.jpg",
+      "split": "train",
+      "origin": "89049.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 599.87
+    },
+    {
+      "file": "vid_89057_f02730_0468.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 198.17
+    },
+    {
+      "file": "vid_89057_f03150_0540.jpg",
+      "split": "train",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 631.09
+    },
+    {
+      "file": "vid_89057_f02170_0372.jpg",
+      "split": "val",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 638.77
+    },
+    {
+      "file": "img_89053.jpg",
+      "split": "val",
+      "origin": "89053.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 646.01
+    },
+    {
+      "file": "img_89051.jpg",
+      "split": "val",
+      "origin": "89051.jpg",
+      "size": [
+        1280,
+        960
+      ],
+      "sharpness": 310.93
+    },
+    {
+      "file": "vid_89059_f00180_0060.jpg",
+      "split": "val",
+      "origin": "89059.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 111.27
+    },
+    {
+      "file": "vid_89059_f00072_0024.jpg",
+      "split": "val",
+      "origin": "89059.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 57.3
+    },
+    {
+      "file": "img_89027.jpg",
+      "split": "val",
+      "origin": "89027.jpg",
+      "size": [
+        1280,
+        960
+      ],
+      "sharpness": 730.46
+    },
+    {
+      "file": "vid_89057_f01470_0252.jpg",
+      "split": "val",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 200.93
+    },
+    {
+      "file": "vid_89057_f03010_0516.jpg",
+      "split": "val",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 296.52
+    },
+    {
+      "file": "img_89035.jpg",
+      "split": "val",
+      "origin": "89035.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 307.63
+    },
+    {
+      "file": "vid_89057_f02590_0444.jpg",
+      "split": "val",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 280.05
+    },
+    {
+      "file": "img_89037.jpg",
+      "split": "val",
+      "origin": "89037.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 104.79
+    },
+    {
+      "file": "img_89041.jpg",
+      "split": "val",
+      "origin": "89041.jpg",
+      "size": [
+        1280,
+        960
+      ],
+      "sharpness": 126.35
+    },
+    {
+      "file": "img_89052.jpg",
+      "split": "val",
+      "origin": "89052.jpg",
+      "size": [
+        1280,
+        960
+      ],
+      "sharpness": 537.73
+    },
+    {
+      "file": "img_89055.jpg",
+      "split": "val",
+      "origin": "89055.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 303.92
+    },
+    {
+      "file": "vid_89057_f00140_0024.jpg",
+      "split": "val",
+      "origin": "89057.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 480.27
+    },
+    {
+      "file": "img_89026.jpg",
+      "split": "val",
+      "origin": "89026.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 856.67
+    },
+    {
+      "file": "img_89038.jpg",
+      "split": "val",
+      "origin": "89038.jpg",
+      "size": [
+        960,
+        1280
+      ],
+      "sharpness": 461.62
+    },
+    {
+      "file": "vid_89058_f00144_0036.jpg",
+      "split": "val",
+      "origin": "89058.mp4",
+      "size": [
+        720,
+        1280
+      ],
+      "sharpness": 420.86
+    }
+  ]
+}

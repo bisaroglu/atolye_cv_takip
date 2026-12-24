@@ -1,0 +1,15 @@
+path: C:\Users\Behzat\Desktop\atolye_cv_takip\data\mta_yolo_synth
+train: images/train
+val: images/val
+nc: 10
+names:
+  0: izeltas_tornavida
+  1: aixun_havya_istasyonu
+  2: pcb_tutucu_mengene
+  3: buyutecli_tutucu
+  4: multimetre
+  5: quick_861de_sicak_hava
+  6: dewalt_matkap
+  7: kargaburun
+  8: sikma_pensesi
+  9: izeltas_sac_makasi

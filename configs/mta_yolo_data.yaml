@@ -1,0 +1,26 @@
+# TÜBİTAK MTA Atölye Alet Takip - Ultralytics YOLO Veri Seti Konfigürasyonu
+# Kaynak: scripts/prepare_mta_dataset.py çıktısı (data/mta_dataset_raw/)
+# Not: Etiketleme (Roboflow / CVAT / LabelImg) sonrasında labels/train ve labels/val
+# dizinleri YOLO formatında (.txt: class_id xc yc w h) doldurulmalıdır.
+
+path: ../data/mta_dataset_raw
+train: images/train
+val: images/val
+
+nc: 10
+names:
+  0: izeltas_tornavida       # İzeltaş İzoleli Düz Tornavida (89023.jpg)
+  1: aixun_havya_istasyonu   # AiXun Havya İstasyonu (89026.jpg)
+  2: pcb_tutucu_mengene      # PCB Tutucu Mengene (89033.jpg)
+  3: buyutecli_tutucu        # Büyüteçli Tutucu / Üçüncü El (89035.jpg)
+  4: multimetre              # Dijital True RMS Multimetre (89038.jpg)
+  5: quick_861de_sicak_hava  # Quick 861DE Sıcak Hava İstasyonu (89038.jpg)
+  6: dewalt_matkap           # DeWalt 18V XR Akülü Matkap (89043.jpg)
+  7: kargaburun              # Kargaburun Pense (89045.jpg)
+  8: sikma_pensesi           # Sarı Kablo Sıkma Pensesi (89046.jpg)
+  9: izeltas_sac_makasi      # İzeltaş Sac Makası (89055.jpg)
+
+# Ek notlar:
+# - UNI-T DC Güç Kaynağı (89049.jpg) masaüstü sabit ekipman olduğundan
+#   istenirse 11. sınıf (unit_guc_kaynagi) olarak eklenebilir.
+# - Colab eğitimi için bkz.: notebooks/MTA_YOLOv8_Training_Colab.ipynb
