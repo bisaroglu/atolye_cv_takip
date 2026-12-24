@@ -34,10 +34,10 @@ class HandheldSessionTests(unittest.TestCase):
         self.session = HandheldSession()
         self.t = 0.0
 
-    def play(self, seconds: float, frame: Callable[[int], List[dict]]) -> List[ItemEvent]:
+    def play(self, seconds: float, frame: Callable[[int], List[dict]], fps: int = FPS) -> List[ItemEvent]:
         events: List[ItemEvent] = []
-        for i in range(int(seconds * FPS)):
-            self.t += 1 / FPS
+        for i in range(int(seconds * fps)):
+            self.t += 1 / fps
             events += self.session.update(frame(i), self.t, START + timedelta(seconds=self.t))
         return events
 
@@ -60,6 +60,10 @@ class HandheldSessionTests(unittest.TestCase):
         self.assertEqual(len(self.play(30, held("makas"))), 1)
         self.play(2, nothing)
         self.assertEqual(self.play(3, held("makas")), [])
+
+    def test_works_on_a_slow_computer(self) -> None:
+        self.play(3, nothing, fps=2)
+        self.assertEqual(self.names(self.play(5, held("makas"), fps=2)), [("makas", EventType.TAKEN)])
 
     def test_two_tools_one_after_the_other(self) -> None:
         self.play(2, nothing)

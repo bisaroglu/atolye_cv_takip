@@ -19,6 +19,7 @@ from src.config import load_zones, save_zones
 from src.models import ZoneSpec
 from src.palette import BAD, BG, INK, LINE, MUTED, OK, PANEL, TEXT, WARN
 from src.paths import read_image, to_project_relative, write_image
+from src.tool_catalog import CLASS_NAMES, display_name
 
 MIN_ZONE_PX = 24  # smaller drags are treated as accidental clicks
 
@@ -64,7 +65,7 @@ class _ZoneDialog:
 
     def __init__(self, parent: tk.Misc, default_index: int) -> None:
         self.result: Optional[Dict[str, object]] = None
-        self.win = theme.dialog(parent, "Bölge tanımla", 440, 520)
+        self.win = theme.dialog(parent, "Bölge tanımla", 440, 440)
         self._id_edited = False
 
         theme.label(self.win, "Bu bölgede hangi alet duruyor?", 17, bold=True).pack(anchor="w", padx=24, pady=(22, 10))
@@ -86,7 +87,7 @@ class _ZoneDialog:
         name = add("name", "Alet adı", f"Alet {default_index}", 0)
         item_id = add("item_id", "Kimlik (kayıtlarda kullanılır)", f"alet_{default_index}", 2)
         add("category", "Kategori", "el_aleti", 4, 0, 1)
-        add("yolo_class", "YOLO sınıfı (isteğe bağlı)", "", 4, 1, 1)
+        add("yolo_class", "Model sınıfı (isteğe bağlı)", "", 4, 1, 1)
         add("low_thresh", "Alt eşik", "0.48", 6, 0, 1)
         add("high_thresh", "Üst eşik", "0.60", 6, 1, 1)
         name.bind("<KeyRelease>", lambda _e: self._sync_id())
@@ -112,6 +113,10 @@ class _ZoneDialog:
             field = self.fields["item_id"]
             field.delete(0, "end")
             field.insert(0, _slugify_turkish(self.fields["name"].get()))
+        # A tool the model knows gets its class filled in
+        known = {_slugify_turkish(display_name(c)): c for c in CLASS_NAMES}.get(_slugify_turkish(self.fields["name"].get()))
+        if known and not self.fields["yolo_class"].get():
+            self.fields["yolo_class"].insert(0, known)
 
     def _submit(self) -> None:
         values = {key: field.get().strip() for key, field in self.fields.items()}
@@ -126,6 +131,9 @@ class _ZoneDialog:
             return
         if not 0.0 < low < high <= 1.0:
             self.problem.configure(text="Alt eşik üst eşikten küçük, ikisi de 0 ile 1 arasında olmalı.")
+            return
+        if values["yolo_class"] and values["yolo_class"] not in CLASS_NAMES:
+            self.problem.configure(text="Model bu sınıfı tanımıyor. Boş bırakabilirsiniz.")
             return
         self.result = {
             "item_id": _slugify_turkish(values["item_id"] or values["name"]),

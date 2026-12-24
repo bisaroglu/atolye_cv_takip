@@ -93,7 +93,9 @@ class HandCard(ctk.CTkFrame):
 
         if loading:
             return plain("Model yükleniyor", "İlk açılışta birkaç saniye sürer.")
-        if not running or view is None:
+        if running and view is None:
+            return plain("Görüntü bekleniyor", "Kamera açılınca arka plan öğrenilir.")
+        if view is None or not running:
             if last is not None:
                 return result(last, "")
             return plain("Kamerayı başlatın", "Başlat'a basın, sonra bir aleti kameraya gösterin.")

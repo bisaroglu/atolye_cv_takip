@@ -66,6 +66,7 @@ from src.visualizer import FrameVisualizer
 
 HAND_CARD_HEIGHT = 148
 STALL_SEC = 3.0  # live source is reported as disconnected after this long without a frame
+NO_SIGNAL_SEC = 6.0  # no first frame for this long: tell the user what to check
 EVENTS_MIN_HEIGHT = 170
 PHOTO_TYPES = "*.jpg *.jpeg *.png *.bmp *.webp"
 
@@ -180,6 +181,7 @@ class AtolyeTakipApp:
         self._hand_view: Optional[HandView] = None
         self._hand_last: Optional[ItemEvent] = None
         self._hand_loading = False
+        self._waiting_since = 0.0  # when the current source was opened
         self._hand_clock = (0.0, time.perf_counter())  # (session time, wall time) of the last update
 
         self._photo: Optional[ImageTk.PhotoImage] = None
@@ -536,6 +538,7 @@ class AtolyeTakipApp:
             self._error = None
             self._last_frame_wall = 0.0
         self._state_note = None
+        self._waiting_since = time.monotonic()
         self._running = True
         if self._hand_mode:
             self._relearn_background()
@@ -677,6 +680,7 @@ class AtolyeTakipApp:
     def _read_hand_frames(self, stream: CameraStream, stop: threading.Event) -> None:
         """Show every camera frame; recognition runs beside it on the newest one."""
         detector = self._load_hand_detector()
+        self._waiting_since = time.monotonic()
         if stop.is_set():
             return
         stream.start()
@@ -741,7 +745,8 @@ class AtolyeTakipApp:
             except Exception as exc:
                 with self._lock:
                     self._error = f"Algılama hatası: {exc}"
-            fps = 0.8 * fps + 0.2 / max(1e-3, time.perf_counter() - began) if fps else 1.0 / max(1e-3, time.perf_counter() - began)
+            rate = 1.0 / max(1e-3, time.perf_counter() - began)
+            fps = 0.8 * fps + 0.2 * rate if fps else rate
             self._latest_fps = fps
 
     def _record_hand_events(self, events: List[ItemEvent]) -> None:
@@ -863,7 +868,12 @@ class AtolyeTakipApp:
             status = (error, BAD)
         elif self._running:
             if last_wall == 0.0:
-                status = ("Model yükleniyor…" if self._hand_loading else "Bağlanıyor…", WARN)
+                if self._hand_loading:
+                    status = ("Model yükleniyor…", WARN)
+                elif self._no_signal():
+                    status = ("Görüntü alınamıyor, yeniden deneniyor…", BAD)
+                else:
+                    status = ("Bağlanıyor…", WARN)
             elif _source_kind(self.config.source) != "file" and time.monotonic() - last_wall > STALL_SEC:
                 status = ("Bağlantı koptu, yeniden deneniyor…", BAD)
             else:
@@ -887,6 +897,10 @@ class AtolyeTakipApp:
         self._refresh_inventory(statuses, detections, measured)
         self._refresh_events(events)
         self._after_id = self.root.after(40, self._ui_tick)
+
+    def _no_signal(self) -> bool:
+        """True when a source was started a while ago but has not delivered a single frame."""
+        return self._running and self._last_frame_wall == 0.0 and time.monotonic() - self._waiting_since > NO_SIGNAL_SEC
 
     @staticmethod
     def _set_text(lbl: ctk.CTkLabel, text: str, color: str) -> None:
@@ -1008,9 +1022,10 @@ class AtolyeTakipApp:
             return
         with self._lock:
             frame, seq = self._latest_frame_bgr, self._frame_seq
-        if self._drawn == (seq, cw, ch):
+        key = (seq, cw, ch, frame is None and (self._running, self._no_signal()))
+        if self._drawn == key:
             return
-        self._drawn = (seq, cw, ch)
+        self._drawn = key
 
         self.video_canvas.delete("all")
         if frame is None:
@@ -1019,6 +1034,11 @@ class AtolyeTakipApp:
             title, hint = "Referans görüntü yok", "Soldan bir kaynak seçip 'Bölgeleri düzenle' ile panoyu tanımlayın."
             if self._hand_mode:
                 title, hint = "Görüntü kapalı", "Soldan kamerayı seçip 'Başlat'a basın."
+            if self._no_signal():
+                title = "Görüntü alınamıyor"
+                hint = "Kamera takılı mı, başka bir uygulama kullanıyor mu? Telefonda yayın açık mı?"
+            elif self._running:
+                title, hint = "Görüntü bekleniyor", "Kamera açılıyor."
             self.video_canvas.create_text(
                 cw // 2, ch // 2 - int(14 * scale), text=title, fill=TEXT,
                 font=(family, -int(16 * scale), "bold"),

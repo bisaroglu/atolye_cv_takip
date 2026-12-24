@@ -212,7 +212,8 @@ class HandheldSession:
                 self._since = t
         self._window.append(obs)
         keep = max(s.confirm_sec, 1.5)
-        while self._window and t - self._window[0].t > keep:
+        # Slow computers check only 2-3 frames a second; keep enough of them to reach min_hits
+        while len(self._window) > s.min_hits + 2 and t - self._window[0].t > keep:
             self._window.popleft()
         if self._since is not None and t - self._last_hit >= s.clear_sec:
             self._reset_evidence()
