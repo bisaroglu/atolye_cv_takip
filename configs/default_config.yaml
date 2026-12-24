@@ -1,0 +1,22 @@
+# Atölye CV Takip — Varsayılan Uygulama Yapılandırması
+# CLI parametreleri (--source, --zones, --reference, --mode) bu değerleri geçersiz kılar.
+
+source: "data/demo/mta_demo_scenario.mp4"
+zones_path: "configs/demo_zones.json"
+reference_path: "data/demo/mta_reference.png"
+
+# Algılayıcı modu: roi | hybrid | yolo | absdiff
+detector_mode: "roi"
+yolo_weights: "models/mta_best.pt"
+
+# Kamera sarsıntı / açı düzeltme (ArUco DICT_4X4_50 + ORB homografi yedeği)
+use_aruco: true
+
+# Zaman aşımı ve histerezis onay süreleri (saniye)
+missing_confirm_sec: 3.0
+return_confirm_sec: 2.0
+
+# Kayıt ve akış ayarları
+log_dir: "data/logs"
+target_fps: 15.0
+loop_video: false
