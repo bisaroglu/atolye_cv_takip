@@ -1,0 +1,100 @@
+{
+  "reference_image": "data/demo/mta_reference.png",
+  "frame_size": [
+    1280,
+    720
+  ],
+  "aruco_enabled": true,
+  "zones": [
+    {
+      "item_id": "izeltas_tornavida",
+      "name": "İzeltaş Tornavida",
+      "bbox": [
+        195,
+        72,
+        130,
+        280
+      ],
+      "category": "el_aleti",
+      "yolo_class": "izeltas_tornavida",
+      "expected_count": 1,
+      "low_thresh": 0.48,
+      "high_thresh": 0.6
+    },
+    {
+      "item_id": "dewalt_matkap",
+      "name": "DeWalt Akülü Matkap",
+      "bbox": [
+        512,
+        72,
+        256,
+        280
+      ],
+      "category": "guclu_alet",
+      "yolo_class": "dewalt_matkap",
+      "expected_count": 1,
+      "low_thresh": 0.48,
+      "high_thresh": 0.6
+    },
+    {
+      "item_id": "izeltas_sac_makasi",
+      "name": "İzeltaş Sac Makası",
+      "bbox": [
+        940,
+        72,
+        150,
+        280
+      ],
+      "category": "kesme_aleti",
+      "yolo_class": "izeltas_sac_makasi",
+      "expected_count": 1,
+      "low_thresh": 0.48,
+      "high_thresh": 0.6
+    },
+    {
+      "item_id": "kargaburun",
+      "name": "Kargaburun",
+      "bbox": [
+        165,
+        420,
+        232,
+        192
+      ],
+      "category": "el_aleti",
+      "yolo_class": "kargaburun",
+      "expected_count": 1,
+      "low_thresh": 0.48,
+      "high_thresh": 0.6
+    },
+    {
+      "item_id": "buyutecli_tutucu",
+      "name": "Büyüteçli Tutucu",
+      "bbox": [
+        530,
+        386,
+        220,
+        256
+      ],
+      "category": "lehimleme",
+      "yolo_class": "buyutecli_tutucu",
+      "expected_count": 1,
+      "low_thresh": 0.48,
+      "high_thresh": 0.6
+    },
+    {
+      "item_id": "multimetre",
+      "name": "Multimetre",
+      "bbox": [
+        895,
+        398,
+        228,
+        238
+      ],
+      "category": "olcum_aleti",
+      "yolo_class": "multimetre",
+      "expected_count": 1,
+      "low_thresh": 0.48,
+      "high_thresh": 0.6
+    }
+  ]
+}
