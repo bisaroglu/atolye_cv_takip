@@ -1,0 +1,58 @@
+"""Detector package exports and factory constructor."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import List, Optional
+
+import numpy as np
+
+from src.detectors.base import BaseDetector
+from src.detectors.hybrid_detector import HybridDetector
+from src.detectors.roi_detector import ROIDetector
+from src.detectors.yolo_detector import YOLODetector
+from src.models import ZoneSpec
+
+__all__ = [
+    "BaseDetector",
+    "ROIDetector",
+    "YOLODetector",
+    "HybridDetector",
+    "create_detector",
+]
+
+
+def create_detector(
+    mode: str,
+    zones: List[ZoneSpec],
+    ref_bgr: Optional[np.ndarray] = None,
+    yolo_weights: Optional[str] = None,
+) -> BaseDetector:
+    """Instantiate a detector by mode name ('roi', 'yolo', 'hybrid', 'absdiff')."""
+    norm_mode = (mode or "roi").strip().lower()
+    weights = yolo_weights or "models/mta_best.pt"
+
+    if norm_mode == "roi":
+        return ROIDetector(zones=zones, ref_bgr=ref_bgr, ablation_absdiff_only=False)
+
+    if norm_mode == "absdiff":
+        return ROIDetector(zones=zones, ref_bgr=ref_bgr, ablation_absdiff_only=True)
+
+    if norm_mode == "yolo":
+        det = YOLODetector(weights_path=weights, zones=zones)
+        if ref_bgr is not None:
+            det.set_reference(ref_bgr, zones)
+        return det
+
+    if norm_mode == "hybrid":
+        roi_det = ROIDetector(zones=zones, ref_bgr=ref_bgr, ablation_absdiff_only=False)
+        yolo_det: Optional[YOLODetector] = None
+        if Path(weights).is_file():
+            yolo_det = YOLODetector(weights_path=weights, zones=zones)
+            if ref_bgr is not None:
+                yolo_det.set_reference(ref_bgr, zones)
+        return HybridDetector(roi_detector=roi_det, yolo_detector=yolo_det, roi_weight=0.6)
+
+    raise ValueError(
+        f"Unsupported detector mode: {mode!r}. Expected one of: 'roi', 'yolo', 'hybrid', 'absdiff'."
+    )
