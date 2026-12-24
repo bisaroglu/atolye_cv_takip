@@ -1,11 +1,45 @@
-﻿__pycache__/
-*.pyc
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
 .venv/
 venv/
-*.csv
-*.db
-*.sqlite3
-*.mp4
-*.avi
-*.pt
-*.onnx
+env/
+
+# Ultralytics / YOLO local config & cache
+.ultralytics/
+
+# Raw dataset frames (keep repo lightweight & private)
+data/mta_dataset_raw/
+
+# Runtime logs & generated snapshots
+data/logs/*.csv
+data/logs/*.db
+data/logs/*.json
+data/logs/*.md
+
+# Trained model weights (place locally or download from Colab/Drive)
+models/*.pt
+models/*.onnx
+
+# Temporary / OS files
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Explicitly keep demo media, showcase assets, and configs tracked
+!data/demo/*.mp4
+!data/demo/*.png
+!data/demo/*.json
+!assets/*.png
+!assets/*.jpg
+!configs/*.json
+!configs/*.yaml

@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atolye-cv-takip"
+version = "0.1.0"
+description = "Atölye düzenindeki el aletlerini ve ekipmanları kamera görüntüsü üzerinden gerçek zamanlı takip eden Ar-Ge prototipi."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "Atölye CV Takip Ar-Ge Ekibi"},
+]
+keywords = ["computer-vision", "opencv", "aruco", "ssim", "yolo", "inventory-tracking", "workshop"]
+dependencies = [
+    "opencv-python>=4.9.0",
+    "numpy>=1.26.0",
+    "Pillow>=10.0.0",
+    "PyYAML>=6.0",
+    "scipy>=1.11.0",
+]
+
+[project.optional-dependencies]
+yolo = [
+    "ultralytics>=8.3.0",
+]
+dev = [
+    "ruff>=0.4.0",
+    "black>=24.0.0",
+]
+
+[project.urls]
+Repository = "https://github.com/bisaroglu/atolye_cv_takip"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
+
+[tool.black]
+line-length = 100
+target-version = ["py310", "py311", "py312"]
