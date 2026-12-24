@@ -9,7 +9,7 @@ Bu belge, Ar-Ge dersi sunumu için akış önerisini, canlı demo kontrol listes
 1. **Problem Tanımı (1 dk):** Atölyelerde (özellikle TÜBİTAK MTA ve öğrenci laboratuvarlarında) ortak kullanılan el aletlerinin kaybolması, geç fark edilmesi ve gün sonu sayım yükü.
 2. **Proje Hedefi ve Faz-1 Yaklaşımı (1 dk):** Donanım maliyeti ve geliştirme riskini düşürerek önce bilgisayar + telefon kamerası üzerinde çalışan, test edilebilir ve doğrulanmış bir yazılım çekirdeği oluşturmak.
 3. **Mimari ve Algoritma (2 dk):** ArUco/ORB hizalama, LAB CLAHE + SSIM + Canny + HSV çoklu ipucu algılaması, el/engel örtülme koruması ve histerezis/debounce durum makinesi (`docs/MIMARI_VE_ALGORITMA.md`).
-4. **Canlı Demo / Video Önizleme (2–3 dk):** `main.py demo --headless` veya GUI üzerinden el geçişi (sıfır yanlış alarm), `dewalt_matkap` al-koy döngüsü, `multimetre` + `kargaburun` eksik tespiti, "Kontrol Et" uyarısı ve Excel uyumlu Türkçe CSV/Markdown raporu.
+4. **Canlı Demo / Video Önizleme (2–3 dk):** Önce `python main.py` ile bir aleti kameraya gösterip "Alındı", tekrar gösterip "Geri kondu" kaydını gösterin. Ardından `python main.py demo` ile pano senaryosu: el geçişi (sıfır yanlış alarm), `dewalt_matkap` al-koy döngüsü, `multimetre` + `kargaburun` eksik tespiti, "Kontrol Et" uyarısı ve Excel uyumlu Türkçe CSV/Markdown raporu.
 5. **Doğrulama ve Benchmark Bulguları (1.5 dk):** `docs/BENCHMARK_SONUCLARI.md` üzerindeki gerçek Precision/Recall/F1, yanlış pozitif azalması, gecikme ve FPS karşılaştırması.
 6. **Bilinen Sınırlar ve Faz-2 Yol Haritası (1 dk):** Sabit kamera/ışık varsayımı ve gömülü üniteye geçiş planı.
 
@@ -25,7 +25,7 @@ Bu belge, Ar-Ge dersi sunumu için akış önerisini, canlı demo kontrol listes
   - ArUco işaretçiler kadrajda net,
   - Yedek plan: ağ koparsa anında `python main.py` içinde demo videosuna (`data/demo/mta_demo_scenario.mp4`) geçilecek.
 - [ ] `python -m unittest discover -s tests -v` çıktısı ekran görüntüsü veya canlı komut olarak gösterilmeye hazır.
-- [ ] Terminal font boyutu ve Tkinter penceresi projektör çözünürlüğünde okunaklı.
+- [ ] Terminal font boyutu ve uygulama penceresi projektör çözünürlüğünde okunaklı.
 
 ---
 
@@ -33,15 +33,17 @@ Bu belge, Ar-Ge dersi sunumu için akış önerisini, canlı demo kontrol listes
 
 - Faz-1 yalnızca **bilgisayar ve telefon kamerası** (veya USB webcam) ile çalışır; bağımsız enerji/kutu/ekran donanımı sonraki fazdır.
 - En yüksek kararlılık **sabit kamera açısı** ve **makul tutarlılıkta ışık** altında elde edilir.
-- Yalnızca ROI modunda, aynı yuvaya farklı ama benzer renk/boyutlu bir nesne konması algılamayı zorlaştırabilir; bu senaryo özel eğitilmiş `mta_best.pt` ile `hybrid`/`yolo` modunda çözülmektedir.
+- ROI modu yalnızca *var/yok* bilgisini izler; aynı yuvaya benzer renk ve boyutta başka bir nesne konduğunu ayırt etmekte zorlanabilir. `hybrid`/`yolo` modu sınıf bilgisini ekler.
+- "Elimdeki alet" modu aynı türden iki aleti (ör. iki özdeş tornavida) birbirinden ayırt edemez. Tek tek takip için alete işaret gerekir.
+- Eğitim verisinde aletlerin elde çekilmiş gerçek fotoğrafı yoktur; elde tutma görüntüleri yapay üretilmiştir. Ölçülen başarı `README.md` içindedir.
 - Yoğun ve uzun süreli örtülmelerde (örn. bir kişinin alet panosunun önünde 10+ saniye durması) sistem yanlış alarm üretmek yerine `OCCLUDED` modunda bekler; bu bilinçli bir tasarım tercihidir.
 
 ---
 
 ## 4. Jüri / Değerlendirici Soru-Cevap (Q&A) İpuçları
 
-- **"Neden doğrudan YOLO kullanmadınız?"**
-  - *Cevap:* YOLO sınıf eğitimi için yüzlerce etiketli görüntü ister ve yeni bir alet eklendiğinde yeniden eğitim gerekir. Saf OpenCV çoklu ipucu hattımız etiketleme olmadan hemen çalışır, düşük donanımda (Raspberry Pi dahil) yüksek FPS verir ve el örtülmesine karşı hareket kapısı içerir. YOLO ise mimariye **opsiyonel hibrit katman** olarak hazır entegre edilmiştir.
+- **"Neden her yerde YOLO kullanmadınız?"**
+  - *Cevap:* İkisini farklı işler için kullanıyoruz. Elde gösterilen aletin *hangisi* olduğunu bulmak için YOLO11s modeli kullanılır ve yeni alet eklendiğinde yeniden eğitim gerekir. Sabit panoda aletin *yerinde olup olmadığını* izlemek için ise saf OpenCV hattı yeterlidir: etiketleme istemez ve düşük donanımda hızlı çalışır.
 - **"Işık değişince veya biri elini uzatınca yanlış alarm vermiyor mu?"**
   - *Cevap:* LAB + CLAHE parlaklık değişimini normalize eder; ardışık kare farkı hızlı el geçişinde `OCCLUDED` bayrağı açarak debounce sayacını duraklatır; 3 saniyelik `missing_confirm_sec` ve iki eşikli histerezis tek karelik gürültüyü tamamen eler.
 - **"Kamera hafif kayarsa ne olur?"**

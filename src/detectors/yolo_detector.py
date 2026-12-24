@@ -16,6 +16,8 @@ import numpy as np
 
 from src.detectors.base import BaseDetector
 from src.models import DetectionResult, ZoneSpec
+from src.paths import resolve_path
+from src.tool_catalog import display_name
 
 
 def _compute_iou_and_containment(
@@ -45,20 +47,6 @@ def _compute_iou_and_containment(
     return float(inter / union), float(inter / area_a)
 
 
-TURKISH_CLASS_LABELS: Dict[str, str] = {
-    "izeltas_tornavida": "İzeltaş Tornavida",
-    "aixun_havya_istasyonu": "AiXun Havya İstasyonu",
-    "pcb_tutucu_mengene": "PCB Tutucu Mengene",
-    "buyutecli_tutucu": "Büyüteçli Tutucu",
-    "multimetre": "Multimetre",
-    "quick_861de_sicak_hava": "Quick 861DE Sıcak Hava",
-    "dewalt_matkap": "DeWalt Akülü Matkap",
-    "kargaburun": "Kargaburun",
-    "sikma_pensesi": "Sıkma Pensesi",
-    "izeltas_sac_makasi": "İzeltaş Sac Makası",
-}
-
-
 class YOLODetector(BaseDetector):
     """Zone-aware or free-placement YOLO detector for TÜBİTAK MTA tools."""
 
@@ -70,7 +58,7 @@ class YOLODetector(BaseDetector):
         iou_match_thresh: float = 0.25,
         free_placement: bool = False,
     ) -> None:
-        self.weights_path = Path(weights_path)
+        self.weights_path = resolve_path(weights_path)
         self.zones: List[ZoneSpec] = list(zones) if zones is not None else []
         self.conf_thresh: float = float(conf_thresh)
         self.iou_match_thresh: float = float(iou_match_thresh)
@@ -102,44 +90,48 @@ class YOLODetector(BaseDetector):
         """Update active zones (YOLO does not require a pixel reference template)."""
         self.zones = list(zones)
 
-    def detect(self, frame_bgr: np.ndarray) -> Dict[str, DetectionResult]:
-        """Run YOLO inference once on frame_bgr and match predictions (zone IoU or free-placement)."""
+    def scan(self, frame_bgr: np.ndarray, conf: Optional[float] = None) -> List[Dict[str, Any]]:
+        """Every tool visible anywhere in the frame, most certain first.
+
+        Each entry has bbox (x, y, w, h), class_id, class_name, display_name and conf.
+        """
         if frame_bgr is None or frame_bgr.size == 0:
             raise ValueError("Input frame cannot be None or empty.")
         if self._model is None:
             self._load_model()
 
-        preds_raw = self._model.predict(frame_bgr, conf=self.conf_thresh, verbose=False)
-        parsed_preds: List[Tuple[Tuple[float, float, float, float], float, str, int]] = []
-        raw_list: List[Dict[str, Any]] = []
+        found: List[Dict[str, Any]] = []
+        preds = self._model.predict(frame_bgr, conf=self.conf_thresh if conf is None else conf, verbose=False)
+        boxes = getattr(preds[0], "boxes", None) if preds else None
+        if boxes is not None and len(boxes) > 0:
+            for xyxy, conf_val, cls_val in zip(
+                boxes.xyxy.cpu().numpy(), boxes.conf.cpu().numpy(), boxes.cls.cpu().numpy()
+            ):
+                x1, y1, x2, y2 = (float(v) for v in xyxy)
+                cls_name = self._class_names.get(int(cls_val), str(int(cls_val)))
+                found.append(
+                    {
+                        "bbox": (int(round(x1)), int(round(y1)), max(1, int(round(x2 - x1))), max(1, int(round(y2 - y1)))),
+                        "class_id": int(cls_val),
+                        "class_name": cls_name,
+                        "display_name": display_name(cls_name),
+                        "conf": float(conf_val),
+                    }
+                )
+        found.sort(key=lambda item: item["conf"], reverse=True)
+        self.last_raw_detections = found
+        return found
 
-        if preds_raw:
-            boxes = getattr(preds_raw[0], "boxes", None)
-            if boxes is not None and len(boxes) > 0:
-                xyxy_arr = boxes.xyxy.cpu().numpy()
-                conf_arr = boxes.conf.cpu().numpy()
-                cls_arr = boxes.cls.cpu().numpy().astype(int)
-                for xyxy, conf_val, cls_id in zip(xyxy_arr, conf_arr, cls_arr):
-                    x1, y1, x2, y2 = (float(v) for v in xyxy)
-                    bw = max(1.0, x2 - x1)
-                    bh = max(1.0, y2 - y1)
-                    cls_id_int = int(cls_id)
-                    cls_name = self._class_names.get(cls_id_int, str(cls_id_int))
-                    conf_f = float(conf_val)
-                    parsed_preds.append(((x1, y1, bw, bh), conf_f, cls_name, cls_id_int))
-                    tr_name = TURKISH_CLASS_LABELS.get(cls_name.strip().lower(), cls_name)
-                    raw_list.append(
-                        {
-                            "bbox": (int(round(x1)), int(round(y1)), int(round(bw)), int(round(bh))),
-                            "class_id": cls_id_int,
-                            "class_name": cls_name,
-                            "display_name": tr_name,
-                            "conf": conf_f,
-                        }
-                    )
+    @property
+    def class_names(self) -> List[str]:
+        return [self._class_names[i] for i in sorted(self._class_names)]
 
-        raw_list.sort(key=lambda item: item["conf"], reverse=True)
-        self.last_raw_detections = raw_list
+    def detect(self, frame_bgr: np.ndarray) -> Dict[str, DetectionResult]:
+        """Run YOLO inference once on frame_bgr and match predictions (zone IoU or free-placement)."""
+        raw_list = self.scan(frame_bgr)
+        parsed_preds: List[Tuple[Tuple[float, float, float, float], float, str, int]] = [
+            (tuple(float(v) for v in d["bbox"]), d["conf"], d["class_name"], d["class_id"]) for d in raw_list
+        ]
 
         results: Dict[str, DetectionResult] = {}
 

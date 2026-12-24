@@ -1,87 +1,71 @@
-# Veri Seti Hazırlama ve YOLO Eğitimi Rehberi
+# Veri Seti ve YOLO Eğitimi Rehberi
 
-Saf OpenCV çoklu ipucu algılayıcısı (`detector_mode: roi`) etiketli eğitim verisi olmadan hemen çalışır. Aynı bölgedeki farklı nesneleri sınıf düzeyinde ayırt etmek ve **hibrit/YOLO doğrulaması** eklemek için TÜBİTAK MTA çekimleriyle özel YOLOv8/YOLO11 modeli eğitilebilir.
+Kameraya gösterilen aleti tanıyan model `models/mta_best.pt` dosyasıdır. Bu belge modelin hangi verilerle eğitildiğini, nasıl ölçüldüğünü ve yeni alet ekleyince ne yapılacağını anlatır.
 
 ---
 
-## 1. Otomatik Veri Seti Hazırlama (`scripts/prepare_mta_dataset.py`)
+## 1. Veri Seti
 
-Betik ham saha fotoğraf ve videolarından yalnızca temiz, keskin ve birbirinden farklı kareleri seçer:
+| Klasör | İçerik |
+|---|---|
+| `data/mta_dataset_raw/images/` | 91 atölye fotoğrafı (`train` ve `val`) |
+| `data/mta_dataset_raw/labels/` | Fotoğraflardaki 315 aletin kutuları (YOLO biçimi), 46 sınıf |
+| `data/mta_cutouts/<sınıf>/` | Bu fotoğraflardan kesilmiş 189 saydam alet görüntüsü |
+| `src/tool_catalog.py` | 46 aletin kimliği, Türkçe adı ve türü. Sınıf listesinin tek kaynağı |
 
-1. **Tarih / Kaynak Filtreleme:** Varsayılan olarak `C:\Users\Behzat\Downloads\Mobile Devices` klasörünü yalnızca belirtilen çekim tarihi (`--date 2026-12-24`) için filtreler; diğer kişisel dosyalara dokunmaz.
-2. **Laplacian Bulanıklık Filtresi:** Her görüntünün gri tonlamalı Laplacian varyansı (`cv2.Laplacian(gray, cv2.CV_64F).var()`) hesaplanır; el titremesi veya hareket bulanıklığı olan kareler otomatik elenir.
-3. **Algısal dHash Tekilleştirme:** Videodan alınan art arda benzer kareleri eleyerek etiketleme emeğini düşürmek için 64-bit fark özeti (dHash) Hamming mesafesi kullanılır.
-4. **Otomatik 80/20 Bölme:** Seçilen görüntüler (en uzun kenar ≤ 1280 px) deterministik biçimde:
-   - `data/mta_dataset_raw/images/train`
-   - `data/mta_dataset_raw/images/val`
-   - `data/mta_dataset_raw/labels/train` (etiketler için hazır boş klasör)
-   - `data/mta_dataset_raw/labels/val`
-   altına yazılır ve `dataset_manifest.json` özeti ile `assets/mta_tools_catalog.jpg` kataloğu üretilir.
+Fotoğrafların hepsi tezgahta veya panoda duran aletleri gösterir, **elde tutulan alet fotoğrafı yoktur**. Yalnızca bu fotoğraflarla eğitilen bir model canlı kamerada elde tutulan aleti tanıyamaz. Bu yüzden eğitim seti kesilmiş aletlerden üretilir: alet rastgele bir odaya veya insan fotoğrafına, gerçek boyutuna uygun ölçekte yerleştirilir ve bir kısmı gerçek bir elle örtülür. Işık, açı, bulanıklık ve kamera gürültüsü de değiştirilir.
+
+> **Gizlilik:** `data/mta_dataset_raw/` ve `models/mta_best.pt` git deposuna dahildir. Depo herkese açıksa bu fotoğrafları herkes görebilir.
+
+---
+
+## 2. Modeli Yeniden Eğitme
 
 ```powershell
-python scripts/prepare_mta_dataset.py
-# Farklı kaynak klasör / tarih için:
-python scripts/prepare_mta_dataset.py --source-dir "D:\mta_cekimi" --date 2026-12-24
+python scripts/fetch_training_photos.py     # bir kez: arka plan ve el fotoğrafları, yaklaşık 550 MB
+python scripts/build_yolo_training_set.py   # 10.000 görüntü, data/mta_yolo_synth/ altına
+python scripts/train_yolo_local.py          # YOLO11s, 640 piksel; sonuç models/mta_best.pt
 ```
 
-> **Gizlilik ve Git:** `data/mta_dataset_raw/` klasörü `.gitignore` kapsamındadır; ham çekimler GitHub'a yüklenmez.
+- Ekran kartı varsa kendiliğinden kullanılır. Ekran kartı olmayan bir bilgisayarda eğitim saatler sürer. Bu durumda [`notebooks/MTA_YOLOv8_Training_Colab.ipynb`](../notebooks/MTA_YOLOv8_Training_Colab.ipynb) defteri aynı adımları Google Colab'in ücretsiz GPU'sunda çalıştırır.
+- Eski model `models/mta_best_old.pt` adıyla saklanır.
+- Arka planlar COCO val2017, eller Ultralytics Hand Keypoints setinden gelir. Seçilen dosyaların listesi `configs/training_photos.json` içindedir. Bu fotoğraflar depoya eklenmez.
 
 ---
 
-## 2. Roboflow ile Hızlı Etiketleme
+## 3. Başarıyı Dürüst Ölçme
 
-1. [Roboflow](https://roboflow.com/) üzerinde **Object Detection** türünde yeni bir proje açın (örn. `tubitak-mta-atolye`).
-2. `data/mta_dataset_raw/images/train` ve `val` klasörlerindeki görselleri yükleyin.
-3. `configs/mta_yolo_data.yaml` dosyasındaki sınıf adlarıyla birebir tutarlı etiketler tanımlayın (ör. İzeltaş Tornavida, AiXun Havya İstasyonu, PCB Tutucu Mengene, Büyüteçli Tutucu, Multimetre / Quick 861DE, DeWalt Akülü Matkap, Kargaburun, Sarı Sıkma Pensesi, UNI-T DC Güç Kaynağı, İzeltaş Sac Makası).
-4. **Bounding Box** araçlarını her ekipmanın dış sınırlarını sıkı saracak şekilde çizin.
-5. **Dataset → Generate → Augmentations** önerileri:
-   - Parlaklık / Pozlama: `±15%` (atölye ışık değişimi)
-   - Hafif döndürme: `±5°` (kamera eğimi)
-   - Bulanıklık: çok hafif (`<= 1 px`)
-   - *Not:* Sabit pano yerleşimi için agresif kırpma/dikey çevirme kapatılmalıdır.
-6. Dışa aktarım formatı olarak **YOLOv8** (veya YOLO11 uyumlu) seçip ZIP dosyasını indirin.
+Modeli kendi gördüğü fotoğraflarla ölçmek yanıltıcıdır, sonuç neredeyse hep mükemmel çıkar. Doğru yol bazı fotoğrafları ve **onlardan kesilen aletleri** eğitimden tamamen çıkarmaktır:
 
----
+```powershell
+python scripts/build_yolo_training_set.py --exclude img_89025 img_89042 vid_89057_f00630
+python scripts/train_yolo_local.py
+yolo detect val model=models/mta_best.pt data=configs/mta_yolo_data.yaml
+```
 
-## 3. Google Colab'de Eğitim (`notebooks/MTA_YOLOv8_Training_Colab.ipynb`)
-
-1. Depodaki [`notebooks/MTA_YOLOv8_Training_Colab.ipynb`](../notebooks/MTA_YOLOv8_Training_Colab.ipynb) dosyasını Google Colab'e yükleyin.
-2. **Çalışma Zamanı → Çalışma zamanı türünü değiştir → T4 GPU** seçin.
-3. Roboflow'dan indirdiğiniz ZIP arşivini Colab'e yükleyin (veya Google Drive üzerinden bağlayın).
-4. Hücreleri sırasıyla çalıştırın:
-   - `ultralytics` kurulumu ve GPU doğrulaması,
-   - veri seti dosya sayısı ve `data.yaml` kontrolü,
-   - `yolov8n.pt` / `yolo11n.pt` transfer öğrenme eğitimi (`imgsz=640`, başlangıç için `epochs=80–100`),
-   - doğrulama metrikleri (`mAP@50`, `mAP@50-95`, confusion matrix),
-   - en iyi ağırlığın (`best.pt`) `mta_best.pt` adıyla (ve opsiyonel `ONNX`) indirilmesi.
+<!-- @@EVAL@@ -->Ölçüm sürüyor.
 
 ---
 
-## 4. Ağırlığı Projeye Yerleştirme ve Mod Değiştirme
+## 4. Yeni Alet Ekleme
 
-1. İndirdiğiniz ağırlık dosyasını aşağıdaki konuma kopyalayın (`.gitignore` tarafından korunur):
-   ```text
-   models/mta_best.pt
-   ```
-2. Opsiyonel bağımlılığı kurun:
+1. Aletin farklı açılardan 5-10 fotoğrafını çekin. En değerli veri, aletin **elde tutularak** çekilmiş görüntüleridir.
+2. Fotoğrafları `data/mta_dataset_raw/images/train` klasörüne koyun. Uzun bir çekimden kare seçmek için `scripts/prepare_mta_dataset.py` bulanık ve birbirine çok benzeyen kareleri eler:
    ```powershell
-   pip install ultralytics>=8.3.0
+   python scripts/prepare_mta_dataset.py --source-dir "D:\cekimler" --date 2026-12-24
    ```
-3. `configs/default_config.yaml` içinde veya doğrudan CLI üzerinden modu değiştirin:
-   ```powershell
-   # Önerilen dengeli mod (ROI %60 + YOLO %40)
-   python main.py run --source "http://192.168.1.42:8080/video" --mode hybrid
+3. `src/tool_catalog.py` içindeki listenin **sonuna** yeni aleti ekleyin (sıra modelle aynı kalmalıdır) ve `configs/mta_yolo_train.yaml` ile `configs/mta_yolo_data.yaml` sınıf listelerini buna göre güncelleyin.
+4. Fotoğrafları etiketleyin. [Roboflow](https://roboflow.com/), CVAT veya LabelImg ile kutu çizip **YOLO** biçiminde dışa aktarın, `.txt` dosyalarını `data/mta_dataset_raw/labels/train` klasörüne koyun. Fotoğrafta görünen **bütün** aletler etiketlenmelidir, etiketsiz kalan alet modele "bu bir şey değil" diye öğretilir.
+5. Aletin arka planı silinmiş (saydam) görüntülerini `data/mta_cutouts/<sınıf>/<fotoğraf>_0.webp` adıyla, listede kullanılacak 192 piksellik resmini `assets/tools/` klasörüne `<sınıf>.png` adıyla ekleyin.
+6. Aletin en uzun kenarını santimetre olarak `scripts/build_yolo_training_set.py` içindeki `SIZE_CM` tablosuna yazın ve 2. bölümdeki adımları çalıştırın.
 
-   # Yalnızca YOLO algılama modu
-   python main.py run --source "http://192.168.1.42:8080/video" --mode yolo
-   ```
-4. `configs/atolye_zones.json` dosyasındaki her bölgede `yolo_class` ve `expected_count` alanlarının model sınıf adlarıyla eşleştiğini doğrulayın.
+`python -m unittest tests.test_dataset_and_paths` eksik etiket, kesit, resim veya uyuşmayan sınıf listesi varsa söyler.
 
 ---
 
-## 5. 60 Saniyelik Sabit Kamera Saha Test Videosu Hazırlama
+## 5. Sabit Kamera İçin 60 Saniyelik Saha Testi (Pano Modu)
 
-Modeli veya ROI eşiklerini canlı atölyeye almadan önce tek seferlik 60 saniyelik bir doğrulama videosu kaydedin:
+Pano bölgelerini ve eşikleri canlı atölyeye almadan önce tek seferlik bir doğrulama videosu kaydedin:
 
 | Zaman Aralığı | Aksiyon | Beklenen Sistem Davranışı |
 |---|---|---|
@@ -91,6 +75,11 @@ Modeli veya ROI eşiklerini canlı atölyeye almadan önce tek seferlik 60 saniy
 | `25–35 sn` | 2. aleti alın; ortam ışığını hafif açıp kapatın | CLAHE sayesinde kararlı takip |
 | `35–48 sn` | 1. aleti yerine bırakın | ~2 sn sonra `GERI_KONDU` (`duration_sec` dolu) |
 | `48–55 sn` | Tripoda hafifçe dokunun (küçük sarsıntı) | ArUco/ORB ile hizalama korunur |
-| `55–60 sn` | Kapanış, `Kontrol Et` ekran görüntüsü | Yalnızca 2. alet eksik listesinde |
+| `55–60 sn` | Kapanış, "Kontrol et" ekran görüntüsü | Yalnızca 2. alet eksik listesinde |
 
-Bu videoyu `python main.py run --source saha_test_60s.mp4 --zones configs/atolye_zones.json --reference data/atolye_ref.png --no-display` ile çalıştırarak CSV/SQLite çıktısını ve eşik değerlerini hızlıca inceleyebilirsiniz.
+```powershell
+python main.py calibrate --source saha_test_60s.mp4
+python main.py run --mode roi --source saha_test_60s.mp4 --zones configs/custom_zones.json --reference data/reference_custom.png --no-display
+```
+
+Bölgelerde `yolo_class` alanı `src/tool_catalog.py` içindeki sınıf kimliklerinden biri olursa aynı video `--mode hybrid` ile de denenebilir.

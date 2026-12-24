@@ -31,6 +31,7 @@ from src.camera import CameraStream
 from src.config import load_zones
 from src.detectors import ROIDetector
 from src.models import EventType, ItemState, ZoneSpec
+from src.paths import read_image
 from src.tracker import InventoryTracker
 
 
@@ -502,7 +503,7 @@ def render_markdown_report(
             "   Ancak tek başına kare bazlı karar verildiğinde (Debounce Yok), 1.2 saniyelik el geçişi sırasında elin ROI'yi",
             "   kapatması anlık yanlış alarma neden olmaktadır.",
             "3. **Gecikme vs. Yanlış Alarm Ödünleşimi (Latency vs. False-Positive Trade-off):**",
-            f"   `InventoryTracker` üzerindeki `3.0 sn` eksik onay (`missing_confirm_sec`) ve `2.0 sn` iade onay (`return_confirm_sec`)",
+            "   `InventoryTracker` üzerindeki `3.0 sn` eksik onay (`missing_confirm_sec`) ve `2.0 sn` iade onay (`return_confirm_sec`)",
             f"   histerezisi ile hareket tabanlı `OCCLUDED` kilidi ortalama **{m_full.mean_latency_sec:.2f} sn** bilinçli doğrulama gecikmesi",
             f"   eklemekte; buna karşılık yanlış alarmları **{m_naive.fp} -> {m_full.fp}** seviyesine indirerek **%{m_full.f1 * 100:.1f} F1-Skoru** sağlamaktadır.",
             "   Atölye envanter takibinde 3 saniyelik onay süresi operasyonel olarak tamamen kabul edilebilirken, sıfır yanlış alarm kritik önem taşır.",
@@ -526,7 +527,7 @@ def run_all_benchmarks() -> Path:
         if not req.exists():
             raise FileNotFoundError(f"Benchmark için gerekli dosya bulunamadı: {req}")
 
-    ref_bgr = cv2.imread(str(ref_path))
+    ref_bgr = read_image(ref_path)
     if ref_bgr is None:
         raise RuntimeError(f"Referans görüntü okunamadı: {ref_path}")
 

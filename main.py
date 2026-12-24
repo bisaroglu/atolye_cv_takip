@@ -13,16 +13,32 @@ import cv2
 import numpy as np
 
 from src.alignment import BoardAligner, generate_aruco_sheet
-from src.calibrator import run_calibrator
 from src.camera import CameraStream
 from src.config import AppConfig, load_config, load_zones
 from src.detectors import create_detector
+from src.handheld import HAND_NOTE, HAND_SCAN_CONF, HandheldSession
 from src.logger import EventLogger
-from src.models import DetectionResult, EventType, ItemEvent, ItemState, TrackedItemStatus
+from src.models import DetectionResult, ItemEvent, ItemState, TrackedItemStatus
+from src.palette import EVENT_STYLE
+from src.paths import (
+    DEFAULT_CONFIG_PATH,
+    DEMO_REFERENCE,
+    DEMO_VIDEO,
+    DEMO_ZONES,
+    LOCAL_CONFIG_PATH,
+    PROJECT_ROOT,
+    is_stream_url,
+    read_image,
+    resolve_path,
+    resolve_source,
+    write_image,
+)
+from src.tool_catalog import display_name
 from src.tracker import InventoryTracker
 from src.visualizer import FrameVisualizer
 
-PROJECT_ROOT = Path(__file__).resolve().parent
+BOARD_MODES = ["roi", "hybrid", "yolo", "yolo_free", "absdiff"]
+GUI_MODES = ["hand", *BOARD_MODES]
 
 
 def _ensure_utf8_console() -> None:
@@ -33,27 +49,6 @@ def _ensure_utf8_console() -> None:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
-
-
-def _resolve_path(value: str | Path) -> Path:
-    p = Path(value)
-    return p if p.is_absolute() else (PROJECT_ROOT / p)
-
-
-def _read_image_unicode(path: Path) -> Optional[np.ndarray]:
-    if not path.is_file():
-        return None
-    data = np.frombuffer(path.read_bytes(), dtype=np.uint8)
-    return cv2.imdecode(data, cv2.IMREAD_COLOR)
-
-
-def _write_image_unicode(path: Path, frame_bgr: np.ndarray) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    ok, buf = cv2.imencode(path.suffix or ".png", frame_bgr)
-    if not ok:
-        raise RuntimeError(f"Görüntü kodlanamadı: {path}")
-    path.write_bytes(buf.tobytes())
-    return path
 
 
 def _score_preview_frame(
@@ -122,14 +117,22 @@ def _run_pipeline(
     auto_best_preview: bool = False,
     target_fps: float = 15.0,
 ) -> int:
+    if isinstance(source, str) and not is_stream_url(source) and not Path(source).is_file():
+        print(f"[HATA] Kaynak dosya bulunamadı: {source}")
+        return 1
+    if not zones_path.is_file():
+        print(f"[HATA] Bölge dosyası bulunamadı: {zones_path}")
+        print("       Önce şu komutla oluşturun: python main.py calibrate --zones <dosya> --reference <görüntü>")
+        return 1
+
     zones, meta = load_zones(zones_path)
     if not zones:
         print(f"[HATA] Bölge bulunamadı: {zones_path}")
         return 1
 
-    ref_bgr = _read_image_unicode(ref_path)
+    ref_bgr = read_image(ref_path)
     if ref_bgr is None and meta.get("reference_image"):
-        ref_bgr = _read_image_unicode(_resolve_path(meta["reference_image"]))
+        ref_bgr = read_image(resolve_path(meta["reference_image"]))
     if ref_bgr is None:
         print(f"[HATA] Referans görüntü okunamadı: {ref_path}")
         return 1
@@ -142,12 +145,19 @@ def _run_pipeline(
     if use_aligner:
         aligner.set_reference(ref_bgr)
 
-    detector = create_detector(
-        mode=mode,
-        zones=zones,
-        ref_bgr=ref_bgr,
-        yolo_weights=yolo_weights,
-    )
+    try:
+        detector = create_detector(
+            mode=mode,
+            zones=zones,
+            ref_bgr=ref_bgr,
+            yolo_weights=yolo_weights,
+        )
+    except ImportError:
+        print(f"[HATA] '{mode}' modu için ultralytics gerekli: pip install \"ultralytics>=8.3.0\"")
+        return 1
+    except FileNotFoundError as exc:
+        print(f"[HATA] {exc}")
+        return 1
     base_time = datetime.now().replace(microsecond=0)
     tracker = InventoryTracker(
         zones=zones,
@@ -171,7 +181,7 @@ def _run_pipeline(
     best_preview_frame: Optional[np.ndarray] = None
     last_rendered: Optional[np.ndarray] = None
     statuses: Dict[str, TrackedItemStatus] = tracker.get_all_statuses()
-    src_label = Path(str(source)).name if not str(source).startswith(("http", "rtsp")) and not isinstance(source, int) else str(source)
+    src_label = str(source) if isinstance(source, int) or is_stream_url(source) else Path(source).name
 
     t0 = time.perf_counter()
     frame_idx = 0
@@ -249,7 +259,7 @@ def _run_pipeline(
     if save_preview is not None:
         chosen = best_preview_frame if (auto_best_preview and best_preview_frame is not None) else last_rendered
         if chosen is not None:
-            _write_image_unicode(save_preview, chosen)
+            write_image(save_preview, chosen)
             print(f"[OK] Önizleme kaydedildi: {save_preview}")
 
     if output_video is not None and output_video.is_file():
@@ -261,13 +271,99 @@ def _run_pipeline(
     return 0
 
 
+def _run_hand_pipeline(
+    source: Union[str, int],
+    yolo_weights: Optional[str],
+    log_dir: Path,
+    display: bool = False,
+    max_frames: Optional[int] = None,
+    save_preview: Optional[Path] = None,
+    output_video: Optional[Path] = None,
+    realtime_file: bool = False,
+    target_fps: float = 15.0,
+) -> int:
+    """Log the tools a person holds up to the camera, without the desktop window."""
+    from src.detectors import YOLODetector
+
+    if isinstance(source, str) and not is_stream_url(source) and not Path(source).is_file():
+        print(f"[HATA] Kaynak dosya bulunamadı: {source}")
+        return 1
+    try:
+        detector = YOLODetector(weights_path=yolo_weights, free_placement=True)
+    except ImportError:
+        print("[HATA] 'hand' modu için ultralytics gerekli: pip install -r requirements.txt")
+        return 1
+    except FileNotFoundError as exc:
+        print(f"[HATA] {exc}")
+        return 1
+
+    logger = EventLogger(log_dir=log_dir, session_name="cli_hand")
+    session = HandheldSession(logger.get_items_out(HAND_NOTE))
+    visualizer = FrameVisualizer()
+    stream = CameraStream(source=source, target_fps=target_fps, loop_video=False, realtime_file=realtime_file)
+    base = datetime.now().replace(microsecond=0)
+    writer: Optional[cv2.VideoWriter] = None
+    events: List[ItemEvent] = []
+    preview: Optional[np.ndarray] = None
+    frames, t0 = 0, time.perf_counter()
+    try:
+        stream.start()
+        while max_frames is None or frames < max_frames:
+            ok, frame, ts_sec = stream.read()
+            if not ok or frame is None:
+                break
+            now = datetime.fromtimestamp(base.timestamp() + float(ts_sec))
+            for event in session.update(detector.scan(frame, conf=HAND_SCAN_CONF), float(ts_sec), now):
+                logger.log_events([event])
+                events.append(event)
+                print(f"  {event.timestamp:%H:%M:%S}  {EVENT_STYLE[event.event_type][1]:<11} {event.item_name}")
+            rendered = visualizer.render_hand(frame, session.view)
+            if preview is None or session.view.event is not None:
+                preview = rendered
+            if output_video is not None:
+                if writer is None:
+                    output_video.parent.mkdir(parents=True, exist_ok=True)
+                    size = (rendered.shape[1], rendered.shape[0])
+                    writer = cv2.VideoWriter(str(output_video), cv2.VideoWriter_fourcc(*"mp4v"), target_fps, size)
+                writer.write(rendered)
+            if display:
+                cv2.imshow("Atolye CV Takip", rendered)
+                if (cv2.waitKey(1) & 0xFF) == ord("q"):
+                    break
+            frames += 1
+    finally:
+        stream.stop()
+        logger.close()
+        if writer is not None:
+            writer.release()
+        if display:
+            cv2.destroyAllWindows()
+
+    if save_preview is not None and preview is not None:
+        write_image(save_preview, preview)
+        print(f"[OK] Önizleme kaydedildi: {save_preview}")
+    print(f"[OK] {frames} kare işlendi, {len(events)} olay kaydedildi ({frames / (time.perf_counter() - t0):.1f} FPS)")
+    out = ", ".join(display_name(c) for c in session.out_since) or "yok"
+    print(f"[OK] Şu an dışarıda: {out}")
+    return 0
+
+
 def _cmd_gui(args: argparse.Namespace) -> int:
     from src.ui_app import AtolyeTakipApp
 
-    cfg_path = _resolve_path(args.config) if args.config else (PROJECT_ROOT / "configs" / "default_config.yaml")
+    if args.config:
+        cfg_path = save_path = resolve_path(args.config)
+        if not cfg_path.is_file():
+            print(f"[HATA] Yapılandırma dosyası bulunamadı: {cfg_path}")
+            return 1
+    else:
+        # Kullanıcının son ayarları git'e girmeyen local_config.yaml dosyasında tutulur;
+        # açıklamalı default_config.yaml hiçbir zaman üzerine yazılmaz.
+        cfg_path = LOCAL_CONFIG_PATH if LOCAL_CONFIG_PATH.is_file() else DEFAULT_CONFIG_PATH
+        save_path = LOCAL_CONFIG_PATH
     cfg = load_config(cfg_path)
     if args.source is not None:
-        cfg.source = int(args.source) if str(args.source).isdigit() else args.source
+        cfg.source = resolve_source(args.source)
     if args.zones is not None:
         cfg.zones_path = args.zones
     if args.reference is not None:
@@ -275,16 +371,16 @@ def _cmd_gui(args: argparse.Namespace) -> int:
     if args.mode is not None:
         cfg.detector_mode = args.mode
 
-    app = AtolyeTakipApp(config=cfg, config_path=cfg_path if cfg_path.exists() else None, auto_start=args.auto_start)
+    app = AtolyeTakipApp(config=cfg, config_path=save_path, auto_start=args.auto_start)
     app.run()
     return 0
 
 
 def _cmd_demo(args: argparse.Namespace) -> int:
-    demo_video = _resolve_path("data/demo/mta_demo_scenario.mp4")
-    demo_zones = _resolve_path("configs/demo_zones.json")
-    demo_ref = _resolve_path("data/demo/mta_reference.png")
-    preview_out = _resolve_path(args.save_preview) if args.save_preview else _resolve_path("assets/demo_hud_preview.png")
+    demo_video = resolve_path(DEMO_VIDEO)
+    demo_zones = resolve_path(DEMO_ZONES)
+    demo_ref = resolve_path(DEMO_REFERENCE)
+    preview_out = resolve_path(args.save_preview) if args.save_preview else resolve_path("assets/demo_hud_preview.png")
 
     if not args.headless:
         from src.ui_app import AtolyeTakipApp
@@ -308,52 +404,65 @@ def _cmd_demo(args: argparse.Namespace) -> int:
         use_aruco=not args.no_aruco,
         missing_confirm_sec=3.0,
         return_confirm_sec=2.0,
-        log_dir=_resolve_path(args.log_dir),
+        log_dir=resolve_path(args.log_dir),
         realtime_file=False,
         display=False,
         max_frames=args.max_frames,
         save_preview=preview_out,
-        output_video=_resolve_path(args.output_video) if args.output_video else None,
+        output_video=resolve_path(args.output_video) if args.output_video else None,
         auto_best_preview=True,
     )
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    src: Union[str, int] = int(args.source) if str(args.source).isdigit() else args.source
+    src = resolve_source(args.source)
+    if args.mode == "hand":
+        return _run_hand_pipeline(
+            source=src,
+            yolo_weights=args.yolo_weights,
+            log_dir=resolve_path(args.log_dir),
+            display=not args.no_display,
+            max_frames=args.max_frames,
+            save_preview=resolve_path(args.save_preview) if args.save_preview else None,
+            output_video=resolve_path(args.output_video) if args.output_video else None,
+            realtime_file=args.realtime,
+        )
     return _run_pipeline(
         source=src,
-        zones_path=_resolve_path(args.zones),
-        ref_path=_resolve_path(args.reference),
+        zones_path=resolve_path(args.zones),
+        ref_path=resolve_path(args.reference),
         mode=args.mode,
         yolo_weights=args.yolo_weights,
         use_aruco=not args.no_aruco,
         missing_confirm_sec=args.missing_sec,
         return_confirm_sec=args.return_sec,
-        log_dir=_resolve_path(args.log_dir),
+        log_dir=resolve_path(args.log_dir),
         realtime_file=args.realtime,
         display=not args.no_display,
         max_frames=args.max_frames,
-        save_preview=_resolve_path(args.save_preview) if args.save_preview else None,
-        output_video=_resolve_path(args.output_video) if args.output_video else None,
+        save_preview=resolve_path(args.save_preview) if args.save_preview else None,
+        output_video=resolve_path(args.output_video) if args.output_video else None,
         auto_best_preview=False,
     )
 
 
 def _cmd_calibrate(args: argparse.Namespace) -> int:
-    src: Union[str, int] = int(args.source) if str(args.source).isdigit() else args.source
+    from src.calibrator import run_calibrator
+
+    src = resolve_source(args.source)
     ok = run_calibrator(
         source=src,
-        zones_out_path=_resolve_path(args.zones),
-        ref_out_path=_resolve_path(args.reference),
+        zones_out_path=resolve_path(args.zones),
+        ref_out_path=resolve_path(args.reference),
     )
     return 0 if ok else 1
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
-    log_dir = _resolve_path(args.log_dir)
+    log_dir = resolve_path(args.log_dir)
     logger = EventLogger(log_dir=log_dir, session_name="report")
     statuses: Dict[str, TrackedItemStatus] = {}
-    zones_path = _resolve_path(args.zones) if args.zones else None
+    zones_path = resolve_path(args.zones) if args.zones else None
     if zones_path and zones_path.is_file():
         zones, _ = load_zones(zones_path)
         statuses = {
@@ -395,7 +504,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
 
 
 def _cmd_aruco_sheet(args: argparse.Namespace) -> int:
-    out = _resolve_path(args.output)
+    out = resolve_path(args.output)
     saved = generate_aruco_sheet(output_path=out, marker_px=args.marker_px)
     print(f"[OK] ArUco işaretçi sayfası oluşturuldu: {saved}")
     return 0
@@ -414,13 +523,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_gui.add_argument("--source", default=None, help="Video, webcam indeksi veya IP/RTSP URL")
     p_gui.add_argument("--zones", default=None, help="Bölge JSON dosyası")
     p_gui.add_argument("--reference", default=None, help="Referans görüntü yolu")
-    p_gui.add_argument("--mode", choices=["roi", "hybrid", "yolo", "yolo_free", "absdiff"], default=None)
+    p_gui.add_argument("--mode", choices=GUI_MODES, default=None)
     p_gui.add_argument("--auto-start", action="store_true", help="Açılışta izlemeyi otomatik başlat")
 
     # demo
     p_demo = sub.add_parser("demo", help="Hazır TÜBİTAK MTA demo senaryosunu çalıştır")
     p_demo.add_argument("--headless", action="store_true", help="Penceresiz deterministik mod")
-    p_demo.add_argument("--mode", choices=["roi", "hybrid", "yolo", "yolo_free", "absdiff"], default="roi")
+    p_demo.add_argument("--mode", choices=BOARD_MODES, default="roi")
     p_demo.add_argument("--no-aruco", action="store_true")
     p_demo.add_argument("--max-frames", type=int, default=None)
     p_demo.add_argument("--output-video", default=None, help="İşaretlenmiş çıktı MP4 yolu")
@@ -432,7 +541,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--source", required=True, help="Video yolu, webcam (0) veya HTTP/RTSP URL")
     p_run.add_argument("--zones", default="configs/demo_zones.json")
     p_run.add_argument("--reference", default="data/demo/mta_reference.png")
-    p_run.add_argument("--mode", choices=["roi", "hybrid", "yolo", "yolo_free", "absdiff"], default="roi")
+    p_run.add_argument("--mode", choices=GUI_MODES, default="roi")
     p_run.add_argument("--yolo-weights", default="models/mta_best.pt")
     p_run.add_argument("--no-aruco", action="store_true")
     p_run.add_argument("--no-display", action="store_true")

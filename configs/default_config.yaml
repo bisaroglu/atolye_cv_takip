@@ -1,13 +1,20 @@
 # Atölye CV Takip — Varsayılan Uygulama Yapılandırması
 # CLI parametreleri (--source, --zones, --reference, --mode) bu değerleri geçersiz kılar.
+# Uygulamada yapılan seçimler configs/local_config.yaml dosyasına kaydedilir; bu dosya değişmez.
 
-source: "data/demo/mta_demo_scenario.mp4"
+# Görüntü kaynağı: webcam numarası (0, 1, ...), video dosyası ya da telefon/IP kamera adresi
+source: 0
+
+# Algılayıcı modu
+#   hand      : kameraya gösterilen alet tanınır, "Alındı" / "Geri kondu" kaydı düşer
+#   roi       : sabit panodaki bölgeler izlenir (hybrid, yolo, absdiff aynı panonun başka yöntemleri)
+#   yolo_free : bölge olmadan, görüntüdeki bütün aletler izlenir
+detector_mode: "hand"
+yolo_weights: "models/mta_best.pt"
+
+# Pano modları için: bölgeler ve bütün aletler yerindeyken çekilmiş referans görüntü
 zones_path: "configs/demo_zones.json"
 reference_path: "data/demo/mta_reference.png"
-
-# Algılayıcı modu: roi | hybrid | yolo | absdiff
-detector_mode: "roi"
-yolo_weights: "models/mta_best.pt"
 
 # Kamera sarsıntı / açı düzeltme (ArUco DICT_4X4_50 + ORB homografi yedeği)
 use_aruco: true

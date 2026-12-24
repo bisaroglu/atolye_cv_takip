@@ -1,4 +1,4 @@
-"""Interactive Tkinter ROI calibration tool with Turkish label support."""
+"""Interactive window for drawing the board zones on a frame (customtkinter)."""
 
 from __future__ import annotations
 
@@ -6,27 +6,21 @@ import re
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
-from typing import List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
+import customtkinter as ctk
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageTk
 
+from src import theme
 from src.camera import CameraStream
 from src.config import load_zones, save_zones
 from src.models import ZoneSpec
-from src.visualizer import load_turkish_font
+from src.palette import BAD, BG, INK, LINE, MUTED, OK, PANEL, TEXT, WARN
+from src.paths import read_image, to_project_relative, write_image
 
-# Dark-industrial palette
-BG = "#0F172A"
-CARD = "#1E293B"
-BORDER = "#334155"
-TEXT = "#F8FAFC"
-MUTED = "#94A3B8"
-EMERALD = "#10B981"
-AMBER = "#F59E0B"
-RED = "#EF4444"
-SKY = "#38BDF8"
+MIN_ZONE_PX = 24  # smaller drags are treated as accidental clicks
 
 
 def _slugify_turkish(text: str) -> str:
@@ -41,7 +35,7 @@ def _slugify_turkish(text: str) -> str:
 def _grab_clean_frame(source: Union[str, int]) -> Optional[np.ndarray]:
     """Capture a single clean BGR frame from an image file, video, webcam, or stream."""
     if isinstance(source, (str, Path)):
-        src_path = Path(str(source))
+        src_path = Path(source)
         if src_path.is_file() and src_path.suffix.lower() in {
             ".png",
             ".jpg",
@@ -49,7 +43,7 @@ def _grab_clean_frame(source: Union[str, int]) -> Optional[np.ndarray]:
             ".bmp",
             ".webp",
         }:
-            return cv2.imread(str(src_path))
+            return read_image(src_path)
 
     stream = CameraStream(source, target_fps=15.0, loop_video=False, realtime_file=False)
     try:
@@ -65,161 +59,91 @@ def _grab_clean_frame(source: Union[str, int]) -> Optional[np.ndarray]:
     return None
 
 
-class _ZoneDialog(tk.Toplevel):
-    """Dark-themed modal dialog for entering Turkish tool metadata."""
+class _ZoneDialog:
+    """Asks for the name and matching settings of a newly drawn zone."""
 
-    def __init__(
-        self,
-        parent: tk.Misc,
-        default_index: int,
-        initial: Optional[ZoneSpec] = None,
-    ) -> None:
-        super().__init__(parent)
-        self.title("Bölge / Malzeme Tanımla")
-        self.configure(bg=BG)
-        self.resizable(False, False)
-        self.transient(parent)
-        self.grab_set()
+    def __init__(self, parent: tk.Misc, default_index: int) -> None:
+        self.result: Optional[Dict[str, object]] = None
+        self.win = theme.dialog(parent, "Bölge tanımla", 440, 520)
+        self._id_edited = False
 
-        self.result: Optional[dict] = None
+        theme.label(self.win, "Bu bölgede hangi alet duruyor?", 17, bold=True).pack(anchor="w", padx=24, pady=(22, 10))
+        form = ctk.CTkFrame(self.win, fg_color="transparent")
+        form.pack(fill="x", padx=24)
+        form.grid_columnconfigure((0, 1), weight=1, uniform="f")
 
-        frame = tk.Frame(self, bg=CARD, padx=20, pady=18, highlightthickness=1, highlightbackground=BORDER)
-        frame.pack(fill="both", expand=True, padx=14, pady=14)
+        self.fields: Dict[str, ctk.CTkEntry] = {}
 
-        tk.Label(
-            frame,
-            text="Seçilen Bölge Özellikleri",
-            bg=CARD,
-            fg=TEXT,
-            font=("Segoe UI", 12, "bold"),
-        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
+        def add(key: str, text: str, value: str, row: int, col: int = 0, span: int = 2) -> ctk.CTkEntry:
+            pad = (0, 0) if span == 2 else ((0, 6) if col == 0 else (6, 0))
+            theme.label(form, text, 12, color=MUTED).grid(row=row, column=col, columnspan=span, sticky="w", padx=pad, pady=(8, 2))
+            field = theme.entry(form)
+            field.insert(0, value)
+            field.grid(row=row + 1, column=col, columnspan=span, sticky="ew", padx=pad)
+            self.fields[key] = field
+            return field
 
-        self.var_name = tk.StringVar(value=initial.name if initial else f"Alet {default_index}")
-        self.var_id = tk.StringVar(value=initial.item_id if initial else f"alet_{default_index}")
-        self.var_category = tk.StringVar(value=initial.category if initial else "el_aleti")
-        self.var_yolo = tk.StringVar(value=(initial.yolo_class or "") if initial else "")
-        self.var_low = tk.StringVar(value=f"{initial.low_thresh:.2f}" if initial else "0.48")
-        self.var_high = tk.StringVar(value=f"{initial.high_thresh:.2f}" if initial else "0.60")
+        name = add("name", "Alet adı", f"Alet {default_index}", 0)
+        item_id = add("item_id", "Kimlik (kayıtlarda kullanılır)", f"alet_{default_index}", 2)
+        add("category", "Kategori", "el_aleti", 4, 0, 1)
+        add("yolo_class", "YOLO sınıfı (isteğe bağlı)", "", 4, 1, 1)
+        add("low_thresh", "Alt eşik", "0.48", 6, 0, 1)
+        add("high_thresh", "Üst eşik", "0.60", 6, 1, 1)
+        name.bind("<KeyRelease>", lambda _e: self._sync_id())
+        item_id.bind("<Key>", lambda _e: setattr(self, "_id_edited", True))
 
-        fields = [
-            ("Malzeme Adı (Türkçe):", self.var_name),
-            ("Kimlik (item_id):", self.var_id),
-            ("Kategori:", self.var_category),
-            ("YOLO Sınıfı (opsiyonel):", self.var_yolo),
-            ("Alt Eşik (low_thresh):", self.var_low),
-            ("Üst Eşik (high_thresh):", self.var_high),
-        ]
+        self.problem = theme.label(self.win, "", 12, color=BAD)
+        self.problem.pack(anchor="w", padx=24, pady=(8, 0))
 
-        self._user_edited_id = initial is not None
+        row = ctk.CTkFrame(self.win, fg_color="transparent")
+        row.pack(side="bottom", fill="x", padx=24, pady=(0, 20))
+        theme.button(row, "Ekle", self._submit, "primary", width=110).pack(side="right")
+        theme.button(row, "Vazgeç", self.win.destroy, width=100).pack(side="right", padx=(0, 10))
+        self.win.bind("<Return>", lambda _e: self._submit())
 
-        for idx, (label, var) in enumerate(fields, start=1):
-            tk.Label(frame, text=label, bg=CARD, fg=MUTED, font=("Segoe UI", 10)).grid(
-                row=idx, column=0, sticky="w", pady=5, padx=(0, 12)
-            )
-            entry = tk.Entry(
-                frame,
-                textvariable=var,
-                bg=BG,
-                fg=TEXT,
-                insertbackground=TEXT,
-                relief="flat",
-                highlightthickness=1,
-                highlightbackground=BORDER,
-                highlightcolor=SKY,
-                font=("Segoe UI", 10),
-                width=28,
-            )
-            entry.grid(row=idx, column=1, sticky="ew", pady=5, ipady=4)
-            if idx == 1:
-                self._name_entry = entry
-            if idx == 2:
-                entry.bind("<KeyRelease>", self._on_id_edited)
+        def focus() -> None:
+            name.focus_set()
+            name.select_range(0, "end")
 
-        self.var_name.trace_add("write", self._auto_slug)
+        self.win.after(80, focus)
 
-        btn_row = tk.Frame(frame, bg=CARD)
-        btn_row.grid(row=len(fields) + 1, column=0, columnspan=2, sticky="e", pady=(14, 0))
-
-        tk.Button(
-            btn_row,
-            text="İptal",
-            command=self.destroy,
-            bg=BORDER,
-            fg=TEXT,
-            activebackground="#475569",
-            activeforeground=TEXT,
-            relief="flat",
-            padx=14,
-            pady=6,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-        ).pack(side="right", padx=(8, 0))
-
-        tk.Button(
-            btn_row,
-            text="Ekle",
-            command=self._submit,
-            bg=EMERALD,
-            fg="#0F172A",
-            activebackground="#059669",
-            activeforeground="#0F172A",
-            relief="flat",
-            padx=16,
-            pady=6,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-        ).pack(side="right")
-
-        self.bind("<Return>", lambda _e: self._submit())
-        self.bind("<Escape>", lambda _e: self.destroy())
-        self._name_entry.focus_set()
-        self._name_entry.selection_range(0, "end")
-
-        self.update_idletasks()
-        pw = parent.winfo_width() or 1000
-        ph = parent.winfo_height() or 700
-        px = parent.winfo_rootx() + (pw - self.winfo_width()) // 2
-        py = parent.winfo_rooty() + (ph - self.winfo_height()) // 2
-        self.geometry(f"+{max(0, px)}+{max(0, py)}")
-
-    def _on_id_edited(self, _event: tk.Event) -> None:
-        self._user_edited_id = True
-
-    def _auto_slug(self, *_args: object) -> None:
-        if not self._user_edited_id:
-            self.var_id.set(_slugify_turkish(self.var_name.get()))
+    def _sync_id(self) -> None:
+        if not self._id_edited:
+            field = self.fields["item_id"]
+            field.delete(0, "end")
+            field.insert(0, _slugify_turkish(self.fields["name"].get()))
 
     def _submit(self) -> None:
-        name = self.var_name.get().strip()
-        item_id = _slugify_turkish(self.var_id.get() or name)
-        category = self.var_category.get().strip() or "genel"
-        yolo_class = self.var_yolo.get().strip() or None
+        values = {key: field.get().strip() for key, field in self.fields.items()}
+        if not values["name"]:
+            self.problem.configure(text="Alet adı boş olamaz.")
+            return
         try:
-            low = float(self.var_low.get().replace(",", "."))
-            high = float(self.var_high.get().replace(",", "."))
-            if not (0.0 < low < high <= 1.0):
-                raise ValueError("Eşikler 0 < low < high <= 1 olmalıdır.")
-        except ValueError as exc:
-            messagebox.showerror("Geçersiz Eşik", str(exc), parent=self)
+            low = float(values["low_thresh"].replace(",", "."))
+            high = float(values["high_thresh"].replace(",", "."))
+        except ValueError:
+            self.problem.configure(text="Eşikler sayı olmalı, örneğin 0.48.")
             return
-
-        if not name:
-            messagebox.showerror("Eksik Alan", "Malzeme adı boş olamaz.", parent=self)
+        if not 0.0 < low < high <= 1.0:
+            self.problem.configure(text="Alt eşik üst eşikten küçük, ikisi de 0 ile 1 arasında olmalı.")
             return
-
         self.result = {
-            "item_id": item_id,
-            "name": name,
-            "category": category,
-            "yolo_class": yolo_class,
+            "item_id": _slugify_turkish(values["item_id"] or values["name"]),
+            "name": values["name"],
+            "category": values["category"] or "genel",
+            "yolo_class": values["yolo_class"] or None,
             "low_thresh": low,
             "high_thresh": high,
         }
-        self.destroy()
+        self.win.destroy()
+
+    def wait(self) -> Optional[Dict[str, object]]:
+        self.win.wait_window()
+        return self.result
 
 
 class _CalibratorWindow:
-    """Tkinter interactive ROI calibration window."""
+    """Draw, list and delete zones on a still frame, then save them with the frame as reference."""
 
     def __init__(
         self,
@@ -238,359 +162,230 @@ class _CalibratorWindow:
         self.saved = False
 
         self._owns_root = parent is None
-        self.win = tk.Tk() if parent is None else tk.Toplevel(parent)
-        self.win.title("Atölye CV Takip — Bölge Kalibrasyon Aracı")
-        self.win.configure(bg=BG)
-        self.win.geometry("1220x780")
-        self.win.minsize(920, 620)
-        if parent is not None:
+        if parent is None:
+            theme.setup()
+            self.win: Union[ctk.CTk, ctk.CTkToplevel] = ctk.CTk(fg_color=BG)
+        else:
+            self.win = ctk.CTkToplevel(parent, fg_color=BG)
             self.win.transient(parent)
-            self.win.grab_set()
+            theme.grab_when_visible(self.win)
+        self.win.title("Bölgeleri düzenle")
+        self.win.geometry("1240x780")
+        self.win.minsize(940, 620)
+        theme.style_tables(self.win)
 
         self._photo: Optional[ImageTk.PhotoImage] = None
-        self._display_scale = 1.0
-        self._offset_x = 0
-        self._offset_y = 0
+        self._scale = 1.0
+        self._offset = (0, 0)
         self._drag_start: Optional[Tuple[int, int]] = None
-        self._drag_rect_id: Optional[int] = None
+        self._drag_rect: Optional[int] = None
 
         self._build_ui()
         self._refresh_list()
-        self.win.after(60, self._render_canvas)
         self.win.protocol("WM_DELETE_WINDOW", self._cancel)
         self.win.bind("<Control-z>", lambda _e: self._delete_last())
         self.win.bind("<Control-s>", lambda _e: self._save_and_close())
         self.win.bind("<Escape>", lambda _e: self._cancel())
 
     def _build_ui(self) -> None:
-        # Header
-        header = tk.Frame(self.win, bg=CARD, height=58, highlightthickness=1, highlightbackground=BORDER)
-        header.pack(fill="x", padx=12, pady=(12, 6))
-        header.pack_propagate(False)
+        self.win.grid_columnconfigure(0, weight=1)
+        self.win.grid_rowconfigure(1, weight=1)
 
-        tk.Label(
-            header,
-            text="BÖLGE KALİBRASYONU",
-            bg=CARD,
-            fg=TEXT,
-            font=("Segoe UI", 13, "bold"),
-        ).pack(side="left", padx=16)
+        header = ctk.CTkFrame(self.win, fg_color="transparent")
+        header.grid(row=0, column=0, columnspan=2, sticky="ew", padx=20, pady=(16, 14))
+        header.grid_columnconfigure(0, weight=1)
+        theme.label(header, "Bölgeleri düzenle", 20, bold=True).grid(row=0, column=0, sticky="w")
+        theme.label(header, "Görüntüde her aletin çevresine fareyle bir kutu çizin.", 13, color=MUTED).grid(
+            row=1, column=0, sticky="w"
+        )
+        for col, (text, command, kind, width) in enumerate(
+            (
+                ("Kareyi yenile", self._recapture, "secondary", 130),
+                ("Vazgeç", self._cancel, "secondary", 100),
+                ("Kaydet", self._save_and_close, "primary", 110),
+            ),
+            start=1,
+        ):
+            theme.button(header, text, command, kind, width=width, height=40).grid(row=0, column=col, rowspan=2, padx=(10, 0))
 
-        tk.Label(
-            header,
-            text="Görüntü üzerinde fare ile sürükleyerek malzeme bölgelerini çizin",
-            bg=CARD,
-            fg=MUTED,
-            font=("Segoe UI", 9),
-        ).pack(side="left", padx=6)
-
-        btn_specs = [
-            ("Kaydet & Çık", self._save_and_close, EMERALD, "#0F172A"),
-            ("Kareyi Yenile", self._recapture, SKY, "#0F172A"),
-            ("Son Bölgeyi Sil", self._delete_last, AMBER, "#0F172A"),
-            ("İptal", self._cancel, BORDER, TEXT),
-        ]
-        for label, cmd, bg_c, fg_c in btn_specs:
-            tk.Button(
-                header,
-                text=label,
-                command=cmd,
-                bg=bg_c,
-                fg=fg_c,
-                relief="flat",
-                padx=12,
-                pady=6,
-                font=("Segoe UI", 9, "bold"),
-                cursor="hand2",
-            ).pack(side="right", padx=(0, 8), pady=12)
-
-        # Body
-        body = tk.Frame(self.win, bg=BG)
-        body.pack(fill="both", expand=True, padx=12, pady=(0, 12))
-        body.columnconfigure(0, weight=4)
-        body.columnconfigure(1, weight=1, minsize=290)
-        body.rowconfigure(0, weight=1)
-
-        # Canvas card
-        canvas_card = tk.Frame(body, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        canvas_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-
-        self.canvas = tk.Canvas(canvas_card, bg="#0B1120", highlightthickness=0, cursor="crosshair")
-        self.canvas.pack(fill="both", expand=True, padx=6, pady=6)
+        view = theme.panel(self.win)
+        view.grid(row=1, column=0, sticky="nsew", padx=(20, 16), pady=(0, 20))
+        self.canvas = tk.Canvas(view, bg=PANEL, highlightthickness=0, cursor="crosshair")
+        self.canvas.pack(fill="both", expand=True, padx=8, pady=8)
         self.canvas.bind("<Configure>", lambda _e: self._render_canvas())
         self.canvas.bind("<ButtonPress-1>", self._on_press)
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
 
-        # Right sidebar
-        side = tk.Frame(body, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        side.grid(row=0, column=1, sticky="nsew")
+        side = theme.panel(self.win, width=300)
+        side.grid(row=1, column=1, sticky="ns", padx=(0, 20), pady=(0, 20))
+        side.grid_propagate(False)
+        side.grid_columnconfigure(0, weight=1)
+        side.grid_rowconfigure(1, weight=1)
+        self.count_lbl = theme.label(side, "", 14, bold=True)
+        self.count_lbl.grid(row=0, column=0, sticky="w", padx=16, pady=(14, 6))
 
-        tk.Label(
+        self.tree = ttk.Treeview(side, columns=("name",), show="", style="App.Treeview", selectmode="extended")
+        self.tree.grid(row=1, column=0, sticky="nsew", padx=8)
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._render_canvas())
+        self.tree.bind("<Delete>", lambda _e: self._delete_selected())
+
+        actions = ctk.CTkFrame(side, fg_color="transparent")
+        actions.grid(row=2, column=0, sticky="ew", padx=12, pady=(10, 0))
+        actions.grid_columnconfigure((0, 1), weight=1, uniform="a")
+        theme.button(actions, "Seçiliyi sil", self._delete_selected, width=60).grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        theme.button(actions, "Hepsini sil", self._clear_all, "danger", width=60).grid(row=0, column=1, sticky="ew", padx=(4, 0))
+
+        self.var_aruco = tk.BooleanVar(master=self.win, value=True)
+        ctk.CTkCheckBox(
             side,
-            text="Tanımlı Bölgeler",
-            bg=CARD,
-            fg=TEXT,
-            font=("Segoe UI", 11, "bold"),
-        ).pack(anchor="w", padx=12, pady=(12, 6))
-
-        style = ttk.Style(self.win)
-        style.theme_use("clam")
-        style.configure(
-            "Calib.Treeview",
-            background=BG,
-            foreground=TEXT,
-            fieldbackground=BG,
-            borderwidth=0,
-            rowheight=26,
-            font=("Segoe UI", 9),
-        )
-        style.configure(
-            "Calib.Treeview.Heading",
-            background=BORDER,
-            foreground=TEXT,
-            font=("Segoe UI", 9, "bold"),
-            relief="flat",
-        )
-        style.map("Calib.Treeview", background=[("selected", "#1D4ED8")])
-
-        cols = ("name", "bbox")
-        self.tree = ttk.Treeview(side, columns=cols, show="headings", style="Calib.Treeview")
-        self.tree.heading("name", text="Malzeme")
-        self.tree.heading("bbox", text="Kutu (x,y,g,y)")
-        self.tree.column("name", width=155, anchor="w")
-        self.tree.column("bbox", width=110, anchor="center")
-        self.tree.pack(fill="both", expand=True, padx=10, pady=(0, 8))
-
-        side_btns = tk.Frame(side, bg=CARD)
-        side_btns.pack(fill="x", padx=10, pady=(0, 10))
-
-        tk.Button(
-            side_btns,
-            text="Seçiliyi Sil",
-            command=self._delete_selected,
-            bg=RED,
-            fg=TEXT,
-            relief="flat",
-            pady=5,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-        ).pack(side="left", fill="x", expand=True, padx=(0, 4))
-
-        tk.Button(
-            side_btns,
-            text="Tümünü Temizle",
-            command=self._clear_all,
-            bg=BORDER,
-            fg=TEXT,
-            relief="flat",
-            pady=5,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-        ).pack(side="right", fill="x", expand=True, padx=(4, 0))
-
-        self.var_aruco = tk.BooleanVar(value=True)
-        tk.Checkbutton(
-            side,
-            text="ArUco Hizalama Aktif",
+            text="ArUco ile hizala",
             variable=self.var_aruco,
-            bg=CARD,
-            fg=TEXT,
-            selectcolor=BG,
-            activebackground=CARD,
-            activeforeground=TEXT,
-            font=("Segoe UI", 9),
-        ).pack(anchor="w", padx=12, pady=(0, 8))
-
-        self.status_lbl = tk.Label(
-            side,
-            text="Kısayollar: Ctrl+Z geri al • Ctrl+S kaydet",
-            bg=CARD,
-            fg=MUTED,
-            font=("Segoe UI", 8),
+            font=theme.font(13),
+            text_color=TEXT,
+            fg_color=OK,
+            hover_color=OK,
+            checkmark_color=INK,
+            border_color=LINE,
+            border_width=2,
+            checkbox_width=20,
+            checkbox_height=20,
+            corner_radius=5,
+        ).grid(row=3, column=0, sticky="w", padx=14, pady=(14, 4))
+        theme.label(side, "Ctrl+Z son kutuyu siler, Ctrl+S kaydeder.", 12, color=MUTED).grid(
+            row=4, column=0, sticky="w", padx=16, pady=(6, 14)
         )
-        self.status_lbl.pack(anchor="w", padx=12, pady=(0, 10))
 
     def _canvas_to_frame(self, cx: int, cy: int) -> Tuple[int, int]:
         h, w = self.frame_bgr.shape[:2]
-        fx = int(round((cx - self._offset_x) / max(self._display_scale, 1e-6)))
-        fy = int(round((cy - self._offset_y) / max(self._display_scale, 1e-6)))
+        fx = int(round((cx - self._offset[0]) / max(self._scale, 1e-6)))
+        fy = int(round((cy - self._offset[1]) / max(self._scale, 1e-6)))
         return max(0, min(w - 1, fx)), max(0, min(h - 1, fy))
 
     def _render_canvas(self) -> None:
-        cw = self.canvas.winfo_width()
-        ch = self.canvas.winfo_height()
+        cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
         if cw < 20 or ch < 20:
             return
-
         fh, fw = self.frame_bgr.shape[:2]
-        scale = min(cw / fw, ch / fh)
-        self._display_scale = scale
-        nw = max(1, int(round(fw * scale)))
-        nh = max(1, int(round(fh * scale)))
-        self._offset_x = (cw - nw) // 2
-        self._offset_y = (ch - nh) // 2
+        self._scale = min(cw / fw, ch / fh)
+        nw, nh = max(1, round(fw * self._scale)), max(1, round(fh * self._scale))
+        self._offset = ((cw - nw) // 2, (ch - nh) // 2)
 
-        rgb = cv2.cvtColor(self.frame_bgr, cv2.COLOR_BGR2RGB)
-        img = Image.fromarray(rgb).convert("RGBA")
-        overlay = Image.new("RGBA", (fw, fh), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay)
-        font = load_turkish_font(max(12, int(round(14 * (fw / 1280.0)))), bold=True)
-
-        for idx, z in enumerate(self.zones, start=1):
-            x, y, bw, bh = z.bbox
-            draw.rounded_rectangle(
-                [x, y, x + bw, y + bh],
-                radius=6,
-                fill=(16, 185, 129, 34),
-                outline=(16, 185, 129, 240),
-                width=2,
-            )
-            tag = f"{idx}. {z.name}"
-            tb = draw.textbbox((0, 0), tag, font=font)
-            tw, th = tb[2] - tb[0], tb[3] - tb[1]
-            ty = max(2, y - th - 10)
-            draw.rounded_rectangle(
-                [x, ty, x + tw + 14, ty + th + 8],
-                radius=4,
-                fill=(15, 23, 42, 225),
-                outline=(16, 185, 129, 220),
-                width=1,
-            )
-            draw.text((x + 7, ty + 3), tag, font=font, fill=(248, 250, 252, 255))
-
-        merged = Image.alpha_composite(img, overlay).convert("RGB")
-        resized = merged.resize((nw, nh), Image.Resampling.LANCZOS)
-        self._photo = ImageTk.PhotoImage(resized)
-
+        resized = cv2.resize(
+            cv2.cvtColor(self.frame_bgr, cv2.COLOR_BGR2RGB),
+            (nw, nh),
+            interpolation=cv2.INTER_AREA if self._scale < 1 else cv2.INTER_LINEAR,
+        )
+        self._photo = ImageTk.PhotoImage(Image.fromarray(resized), master=self.win)
         self.canvas.delete("all")
-        self.canvas.create_image(self._offset_x, self._offset_y, anchor="nw", image=self._photo)
+        self.canvas.create_image(*self._offset, anchor="nw", image=self._photo)
+
+        ui = theme.window_scale(self.win)
+        family = theme.font().cget("family")
+        selected = set(self.tree.selection())
+        for zone in self.zones:
+            color = WARN if zone.item_id in selected else TEXT
+            x, y, w, h = zone.bbox
+            x0, y0 = self._offset[0] + x * self._scale, self._offset[1] + y * self._scale
+            x1, y1 = x0 + w * self._scale, y0 + h * self._scale
+            self.canvas.create_rectangle(x0, y0, x1, y1, outline=color, width=2)
+            text = self.canvas.create_text(
+                x0 + 6 * ui, y0 + 5 * ui, anchor="nw", text=zone.name, fill=INK,
+                font=(family, -int(12 * ui), "bold"), width=max(40, x1 - x0 - 12 * ui),
+            )
+            left, top, right, bottom = self.canvas.bbox(text)
+            tag = self.canvas.create_rectangle(
+                left - 6 * ui, top - 4 * ui, right + 6 * ui, bottom + 4 * ui, fill=color, width=0
+            )
+            self.canvas.tag_lower(tag, text)
 
     def _on_press(self, event: tk.Event) -> None:
         self._drag_start = (event.x, event.y)
-        if self._drag_rect_id is not None:
-            self.canvas.delete(self._drag_rect_id)
-        self._drag_rect_id = self.canvas.create_rectangle(
-            event.x, event.y, event.x, event.y, outline=SKY, width=2, dash=(4, 3)
-        )
+        self._drag_rect = self.canvas.create_rectangle(event.x, event.y, event.x, event.y, outline=WARN, width=2, dash=(4, 3))
 
     def _on_drag(self, event: tk.Event) -> None:
-        if self._drag_start and self._drag_rect_id is not None:
-            self.canvas.coords(
-                self._drag_rect_id, self._drag_start[0], self._drag_start[1], event.x, event.y
-            )
+        if self._drag_start and self._drag_rect is not None:
+            self.canvas.coords(self._drag_rect, *self._drag_start, event.x, event.y)
 
     def _on_release(self, event: tk.Event) -> None:
-        if not self._drag_start:
+        if self._drag_start is None:
             return
-        sx, sy = self._drag_start
-        self._drag_start = None
-        if self._drag_rect_id is not None:
-            self.canvas.delete(self._drag_rect_id)
-            self._drag_rect_id = None
-
-        x1, y1 = self._canvas_to_frame(sx, sy)
+        start, self._drag_start = self._drag_start, None
+        x1, y1 = self._canvas_to_frame(*start)
         x2, y2 = self._canvas_to_frame(event.x, event.y)
-        rx, ry = min(x1, x2), min(y1, y2)
-        rw, rh = abs(x2 - x1), abs(y2 - y1)
+        bbox = (min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
+        if bbox[2] >= MIN_ZONE_PX and bbox[3] >= MIN_ZONE_PX:
+            answer = _ZoneDialog(self.win, default_index=len(self.zones) + 1).wait()
+            if self._owns_root is False:
+                self.win.grab_set()
+            if answer:
+                self._add_zone(bbox, answer)
+        if self._drag_rect is not None:
+            self.canvas.delete(self._drag_rect)
+            self._drag_rect = None
 
-        if rw < 24 or rh < 24:
-            return
-
-        dlg = _ZoneDialog(self.win, default_index=len(self.zones) + 1)
-        self.win.wait_window(dlg)
-        if not dlg.result:
-            return
-
-        # Guarantee unique item_id
-        existing_ids = {z.item_id for z in self.zones}
-        base_id = dlg.result["item_id"]
-        item_id = base_id
+    def _add_zone(self, bbox: Tuple[int, int, int, int], answer: Dict[str, object]) -> None:
+        taken = {z.item_id for z in self.zones}
+        base_id = item_id = str(answer["item_id"])
         suffix = 2
-        while item_id in existing_ids:
+        while item_id in taken:
             item_id = f"{base_id}_{suffix}"
             suffix += 1
-
-        zone = ZoneSpec(
-            item_id=item_id,
-            name=dlg.result["name"],
-            bbox=(rx, ry, rw, rh),
-            category=dlg.result["category"],
-            yolo_class=dlg.result["yolo_class"],
-            expected_count=1,
-            low_thresh=dlg.result["low_thresh"],
-            high_thresh=dlg.result["high_thresh"],
-        )
-        self.zones.append(zone)
+        self.zones.append(ZoneSpec(**{**answer, "item_id": item_id, "bbox": bbox}))  # type: ignore[arg-type]
         self._refresh_list()
-        self._render_canvas()
 
     def _refresh_list(self) -> None:
-        for row in self.tree.get_children():
-            self.tree.delete(row)
-        for z in self.zones:
-            self.tree.insert("", "end", iid=z.item_id, values=(z.name, f"{z.bbox[0]},{z.bbox[1]},{z.bbox[2]},{z.bbox[3]}"))
-        self.status_lbl.configure(text=f"Toplam {len(self.zones)} bölge • Ctrl+Z geri al • Ctrl+S kaydet")
+        self.tree.delete(*self.tree.get_children())
+        for zone in self.zones:
+            self.tree.insert("", "end", iid=zone.item_id, values=(zone.name,))
+        self.count_lbl.configure(text=f"{len(self.zones)} bölge" if self.zones else "Henüz bölge yok")
+        self._render_canvas()
 
     def _delete_last(self) -> None:
         if self.zones:
             self.zones.pop()
             self._refresh_list()
-            self._render_canvas()
 
     def _delete_selected(self) -> None:
-        sel = self.tree.selection()
-        if not sel:
-            return
-        ids = set(sel)
-        self.zones = [z for z in self.zones if z.item_id not in ids]
-        self._refresh_list()
-        self._render_canvas()
+        ids = set(self.tree.selection())
+        if ids:
+            self.zones = [z for z in self.zones if z.item_id not in ids]
+            self._refresh_list()
 
     def _clear_all(self) -> None:
-        if not self.zones:
-            return
-        if messagebox.askyesno("Tümünü Temizle", "Tüm tanımlı bölgeler silinsin mi?", parent=self.win):
+        if self.zones and messagebox.askyesno("Hepsini sil", "Tüm bölgeler silinsin mi?", parent=self.win):
             self.zones.clear()
             self._refresh_list()
-            self._render_canvas()
 
     def _recapture(self) -> None:
         fresh = _grab_clean_frame(self.source)
         if fresh is None:
-            messagebox.showwarning("Kare Alınamadı", "Kaynaktan yeni görüntü alınamadı.", parent=self.win)
+            messagebox.showwarning("Görüntü alınamadı", "Kaynaktan yeni görüntü alınamadı.", parent=self.win)
             return
         self.frame_bgr = fresh
         self._render_canvas()
 
     def _save_and_close(self) -> None:
         if not self.zones:
-            messagebox.showwarning("Bölge Yok", "Lütfen kaydetmeden önce en az bir bölge çizin.", parent=self.win)
+            messagebox.showwarning("Bölge yok", "Kaydetmeden önce en az bir bölge çizin.", parent=self.win)
             return
-
-        self.ref_out_path.parent.mkdir(parents=True, exist_ok=True)
-        self.zones_out_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # cv2.imwrite handles Unicode paths safely using imencode
-        ok, buf = cv2.imencode(".png", self.frame_bgr)
-        if not ok:
-            messagebox.showerror("Hata", "Referans görüntü PNG olarak kodlanamadı.", parent=self.win)
-            return
-        self.ref_out_path.write_bytes(buf.tobytes())
-
         fh, fw = self.frame_bgr.shape[:2]
-        save_zones(
-            self.zones_out_path,
-            self.zones,
-            reference_image=str(self.ref_out_path.as_posix()),
-            frame_size=(fw, fh),
-            aruco_enabled=bool(self.var_aruco.get()),
-        )
+        try:
+            write_image(self.ref_out_path, self.frame_bgr)
+            save_zones(
+                self.zones_out_path,
+                self.zones,
+                reference_image=to_project_relative(self.ref_out_path),
+                frame_size=(fw, fh),
+                aruco_enabled=bool(self.var_aruco.get()),
+            )
+        except (OSError, RuntimeError) as exc:
+            messagebox.showerror("Kaydedilemedi", str(exc), parent=self.win)
+            return
         self.saved = True
         self.win.destroy()
 
     def _cancel(self) -> None:
-        self.saved = False
         self.win.destroy()
 
     def run(self) -> bool:
@@ -606,41 +401,29 @@ def run_calibrator(
     zones_out_path: Union[str, Path],
     ref_out_path: Union[str, Path],
     parent: Optional[tk.Misc] = None,
-    preload_existing: bool = True,
+    initial_zones: Optional[List[ZoneSpec]] = None,
 ) -> bool:
-    """Launch the interactive ROI calibration tool.
+    """Open the zone editor on one frame of `source`; True if zones and reference were saved.
 
-    Returns True if reference image and zones JSON were saved successfully.
+    Starts from `initial_zones`, or from the zones already in `zones_out_path` when omitted.
     """
-    zones_path = Path(zones_out_path)
-    ref_path = Path(ref_out_path)
+    zones_path, ref_path = Path(zones_out_path), Path(ref_out_path)
 
     frame = _grab_clean_frame(source)
     if frame is None:
+        text = f"Bölge çizmek için kaynaktan görüntü alınamadı:\n{source}"
         if parent is not None:
-            messagebox.showerror(
-                "Kaynak Hatası",
-                f"Kalibrasyon için kaynaktan görüntü alınamadı:\n{source}",
-                parent=parent,
-            )
+            messagebox.showerror("Görüntü alınamadı", text, parent=parent)
         else:
-            print(f"[HATA] Kalibrasyon için kaynaktan görüntü alınamadı: {source}")
+            print(f"[HATA] {text}")
         return False
 
-    initial_zones: List[ZoneSpec] = []
-    if preload_existing and zones_path.is_file():
-        try:
-            existing, _meta = load_zones(zones_path)
-            initial_zones = existing
-        except Exception:
-            initial_zones = []
+    if initial_zones is None:
+        initial_zones = []
+        if zones_path.is_file():
+            try:
+                initial_zones, _meta = load_zones(zones_path)
+            except (OSError, ValueError, KeyError) as exc:
+                print(f"[UYARI] Mevcut bölgeler okunamadı, boş başlanıyor: {exc}")
 
-    app = _CalibratorWindow(
-        source=source,
-        frame_bgr=frame,
-        zones_out_path=zones_path,
-        ref_out_path=ref_path,
-        initial_zones=initial_zones,
-        parent=parent,
-    )
-    return app.run()
+    return _CalibratorWindow(source, frame, zones_path, ref_path, initial_zones, parent).run()

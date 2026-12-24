@@ -1,7 +1,7 @@
 {
   "generated_at": "2026-12-24T13:41:33",
   "date_filter": "2026-12-24",
-  "source_dir": "C:\\Users\\Behzat\\Downloads\\Mobile Devices",
+  "source_dir": "Mobile Devices",
   "params": {
     "max_dim": 1280,
     "photo_blur_thresh": 30.0,
@@ -53,7 +53,7 @@
         "kept": 4
       }
     ],
-    "catalog_path": "C:\\Users\\Behzat\\Desktop\\atolye_cv_takip\\assets\\mta_tools_catalog.jpg",
+    "catalog_path": "assets/mta_tools_catalog.jpg",
     "catalog_size_bytes": 162789,
     "catalog_items_used": [
       "89023.jpg",

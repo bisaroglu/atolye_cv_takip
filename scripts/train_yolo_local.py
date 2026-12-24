@@ -1,95 +1,128 @@
-"""Train a custom 10-class YOLO11n model locally on TÜBİTAK MTA tools.
+"""Train the tool model on the set made by scripts/build_yolo_training_set.py.
 
-Saves best weights to `models/mta_best.pt` and runs sanity inference on
-`data/demo/mta_reference.png`.
+    python scripts/train_yolo_local.py                                  # from COCO-pretrained YOLO11s
+    python scripts/train_yolo_local.py --base models/mta_best.pt --epochs 2 --lr 0.0001   # continue
+
+Uses the GPU when there is one. On a CPU with bfloat16 support (AVX512-BF16 / AMX) the forward pass
+runs in bfloat16, which makes an epoch about 3.5 times shorter.
+The result replaces models/mta_best.pt; the previous file is kept as models/mta_best_old.pt.
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 import shutil
-import sys
 from pathlib import Path
+from typing import Any, List, Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 YOLO_CFG_DIR = REPO_ROOT / ".ultralytics"
 YOLO_CFG_DIR.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("YOLO_CONFIG_DIR", str(YOLO_CFG_DIR))
 
-import cv2
+import torch
 from ultralytics import YOLO
+from ultralytics.models.yolo.detect import DetectionTrainer
+from ultralytics.nn.tasks import DetectionModel
 
 TRAIN_YAML = REPO_ROOT / "configs" / "mta_yolo_train.yaml"
+TRAIN_IMAGES = REPO_ROOT / "data" / "mta_yolo_synth" / "images" / "train"
 OUT_WEIGHTS = REPO_ROOT / "models" / "mta_best.pt"
-REF_IMAGE = REPO_ROOT / "data" / "demo" / "mta_reference.png"
 
 
-def main() -> int:
-    if not TRAIN_YAML.is_file():
-        print(f"[ERROR] Missing training YAML: {TRAIN_YAML}. Run scripts/build_yolo_training_set.py first.")
+def _to_float(value: Any) -> Any:
+    if torch.is_tensor(value):
+        return value.float() if value.is_floating_point() else value
+    if isinstance(value, dict):
+        return {k: _to_float(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_to_float(v) for v in value)
+    return value
+
+
+_float32_predict = DetectionModel.predict
+
+
+def _bf16_predict(self: DetectionModel, x: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+    """Training forward pass in bfloat16; the loss still sees float32."""
+    if not self.training:
+        return _float32_predict(self, x, *args, **kwargs)
+    with torch.autocast("cpu", torch.bfloat16):
+        return _to_float(_float32_predict(self, x.contiguous(memory_format=torch.channels_last), *args, **kwargs))
+
+
+class _CpuTrainer(DetectionTrainer):
+    def get_model(self, *args: Any, **kwargs: Any) -> DetectionModel:
+        return super().get_model(*args, **kwargs).to(memory_format=torch.channels_last)
+
+
+def _cpu_has_bf16() -> bool:
+    try:
+        return "avx512_bf16" in Path("/proc/cpuinfo").read_text()
+    except OSError:
+        return False
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--base", default="yolo11s.pt", help="weights to start from")
+    parser.add_argument("--epochs", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=0.00025)
+    parser.add_argument("--imgsz", type=int, default=640)
+    parser.add_argument("--batch", type=int, default=16)
+    parser.add_argument("--freeze", type=int, default=5, help="number of first layers kept as they are")
+    parser.add_argument("--workers", type=int, default=3)
+    args = parser.parse_args(argv)
+
+    if not TRAIN_IMAGES.is_dir():
+        print(f"[ERROR] Missing {TRAIN_IMAGES}. Run scripts/build_yolo_training_set.py first.")
         return 1
 
-    OUT_WEIGHTS.parent.mkdir(parents=True, exist_ok=True)
-    print(f"[INFO] Starting YOLO11n CPU training using {TRAIN_YAML} ...")
-    model = YOLO("yolo11n.pt")
-
-    results = model.train(
+    on_gpu = torch.cuda.is_available()
+    trainer = DetectionTrainer
+    if not on_gpu and _cpu_has_bf16():
+        trainer, DetectionModel.predict = _CpuTrainer, _bf16_predict
+    model = YOLO(args.base)
+    model.train(
+        trainer=trainer,
         data=str(TRAIN_YAML),
-        imgsz=416,
-        epochs=20,
-        batch=16,
-        device="cpu",
-        workers=4,
-        cache=True,
-        patience=8,
+        epochs=args.epochs,
+        imgsz=args.imgsz,
+        batch=args.batch,
+        nbs=args.batch,
+        device=0 if on_gpu else "cpu",
+        workers=args.workers,
+        optimizer="AdamW",
+        lr0=args.lr,
+        lrf=0.03,
+        cos_lr=True,
+        warmup_epochs=0.3,
+        warmup_bias_lr=0.0,  # the default 0.1 is meant for SGD and wrecks the pretrained layers with AdamW
+        freeze=args.freeze,
+        # The set already contains varied scenes, so only light changes are added on top
+        mosaic=0.15,
+        close_mosaic=1,
+        scale=0.2,
+        translate=0.05,
+        hsv_h=0.01,
+        hsv_s=0.2,
+        hsv_v=0.15,
         project=str(REPO_ROOT / "runs" / "mta_yolo"),
-        name="mta_v1",
+        name="mta",
         exist_ok=True,
-        verbose=True,
+        plots=False,
     )
 
-    best_pt = REPO_ROOT / "runs" / "mta_yolo" / "mta_v1" / "weights" / "best.pt"
-    if not best_pt.is_file():
-        print(f"[ERROR] Expected best weights not found at: {best_pt}")
+    last = REPO_ROOT / "runs" / "mta_yolo" / "mta" / "weights" / "last.pt"
+    if not last.is_file():
+        print(f"[ERROR] Expected weights not found at: {last}")
         return 1
-
-    shutil.copy2(best_pt, OUT_WEIGHTS)
-    size_mb = OUT_WEIGHTS.stat().st_size / (1024 * 1024)
-    print(f"\n[OK] Exported custom weights: {OUT_WEIGHTS} ({size_mb:.2f} MB)")
-
-    # Print validation metrics
-    metrics = getattr(results, "results_dict", None) or {}
-    if metrics:
-        print("[METRICS] Validation summary:")
-        for key in (
-            "metrics/precision(B)",
-            "metrics/recall(B)",
-            "metrics/mAP50(B)",
-            "metrics/mAP50-95(B)",
-        ):
-            if key in metrics:
-                print(f"   {key}: {float(metrics[key]):.4f}")
-
-    # Sanity inference on data/demo/mta_reference.png
-    if REF_IMAGE.is_file():
-        print(f"\n[SANITY] Running inference on {REF_IMAGE} ...")
-        trained = YOLO(str(OUT_WEIGHTS))
-        img = cv2.imread(str(REF_IMAGE))
-        preds = trained.predict(img, conf=0.25, verbose=False)
-        boxes = getattr(preds[0], "boxes", None) if preds else None
-        if boxes is None or len(boxes) == 0:
-            print("   (No detections at conf>=0.25)")
-        else:
-            names = trained.names
-            for xyxy, conf_val, cls_id in zip(
-                boxes.xyxy.cpu().numpy(),
-                boxes.conf.cpu().numpy(),
-                boxes.cls.cpu().numpy().astype(int),
-            ):
-                x1, y1, x2, y2 = (int(round(v)) for v in xyxy)
-                cls_name = names.get(int(cls_id), str(cls_id)) if isinstance(names, dict) else names[int(cls_id)]
-                print(f"   - {cls_name:<24} conf={float(conf_val):.3f} box=({x1},{y1},{x2-x1},{y2-y1})")
-
+    if OUT_WEIGHTS.is_file():
+        shutil.copy2(OUT_WEIGHTS, OUT_WEIGHTS.with_name("mta_best_old.pt"))
+    shutil.copy2(last, OUT_WEIGHTS)
+    print(f"[OK] {OUT_WEIGHTS} ({OUT_WEIGHTS.stat().st_size / 1e6:.1f} MB)")
+    print("Check it on the real photos: yolo detect val model=models/mta_best.pt data=configs/mta_yolo_data.yaml")
     return 0
 
 

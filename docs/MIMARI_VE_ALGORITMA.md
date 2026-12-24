@@ -4,7 +4,11 @@ Bu belge, **Atölye CV Takip** sisteminin uçtan uca görüntü işleme hattın�
 
 ---
 
-## 1. Uçtan Uca İşlem Hattı
+Uygulamanın iki modu vardır. 1–5. bölümler sabit panoyu izleyen modları (`roi`, `hybrid`, `yolo`, `absdiff`), 6. bölüm kameraya gösterilen aleti tanıyan `hand` modunu anlatır.
+
+---
+
+## 1. Pano Modlarının İşlem Hattı
 
 ```mermaid
 flowchart TD
@@ -84,7 +88,7 @@ Eğer $m_t > \mathrm{motion\_thresh}$ (varsayılan `26.0`) ise bölge geçici ol
 
 `detector_mode` değeri `yolo` veya `hybrid` seçildiğinde ve `models/mta_best.pt` mevcutsa:
 - `YOLODetector`, `ultralytics` kütüphanesini içe aktarmadan önce `YOLO_CONFIG_DIR` değişkenini depo içi `.ultralytics/` klasörüne yönlendirir.
-- Algılanan sınırlayıcı kutular IoU ve beklenen sınıf/adet (`yolo_class`, `expected_count`) kriterleriyle her `ZoneSpec` bölgesine eşlenir.
+- `hybrid` ve `yolo` modlarında algılanan sınırlayıcı kutular IoU ve beklenen sınıf/adet (`yolo_class`, `expected_count`) kriterleriyle her `ZoneSpec` bölgesine eşlenir.
 - `HybridDetector`, hem ROI hem YOLO skorunu birleştirir:
 
 $$S_{\mathrm{hybrid}} = w_{\mathrm{roi}} \cdot S_{\mathrm{roi}} + (1 - w_{\mathrm{roi}}) \cdot S_{\mathrm{yolo}} \quad (w_{\mathrm{roi}} = 0.60)$$
@@ -124,7 +128,21 @@ stateDiagram-v2
 
 ---
 
-## 6. Kayıt ve Raporlama (`src/logger.py`)
+## 6. "Elimdeki Alet" Modu (`src/handheld.py`)
+
+Bu modda pano, bölge ve hizalama yoktur. `YOLODetector.scan()` görüntüdeki aletleri düşük eşikle (`0.20`) listeler, kararı `HandheldSession` verir:
+
+1. **Arka plan:** İlk 1.5 saniyede görünen aletler ve bir yerde 8 saniye kıpırdamadan duran aletler arka plandır, kayıt üretmez. Kamera kayarsa yerinde duran aletler yeni konumlarıyla yeniden öğrenilir.
+2. **Kanıt toplama:** Son 1.5 saniyedeki algılamalar sınıf bazında güven puanlarıyla toplanır. Kayıt için süre ≥ 1 sn, ortalama güven ≥ 0.55, kazanan sınıfın payı ≥ %75 ve karelerin en az %60'ında görülme şartı aranır.
+3. **Emin değilse sorma:** 2.5 saniyede bu şartlar sağlanmazsa en güçlü adaylar kullanıcıya sorulur, kendiliğinden kayıt düşülmez.
+4. **Kayıt:** Alet dışarıda değilse `ALINDI`, dışarıdaysa `GERI_KONDU` olayı yazılır. Dışarıdaki aletler SQLite kaydından okunur, bu yüzden uygulama kapanıp açılınca da hatırlanır.
+5. **Tekrar koruması:** Aynı alet 5 saniyeden kısa süre kaybolup dönerse aynı gösterim sayılır.
+
+Eşikler `HandSettings` içindedir. Görüntü kamera hızında akar, tanıma ayrı bir iş parçacığında en yeni kare üzerinde çalışır.
+
+---
+
+## 7. Kayıt ve Raporlama (`src/logger.py`)
 
 - **CSV:** `data/logs/events_YYYY-MM-DD.csv` dosyası **UTF-8-SIG** (BOM'lu) kodlamayla yazılır; Microsoft Excel Türkçe karakterleri (`ğ, ü, ş, ı, ö, ç, İ`) doğrudan doğru açar.
 - **SQLite:** `data/logs/inventory.db` içinde parametreli sorgularla `events` ve `check_snapshots` tablolarına yazılır.

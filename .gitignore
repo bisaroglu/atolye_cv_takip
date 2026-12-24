@@ -16,18 +16,16 @@ env/
 .ultralytics/
 
 # Runtime logs & generated snapshots
-data/logs/*.csv
-data/logs/*.db
-data/logs/*.json
-data/logs/*.md
+data/logs/
 
 # Trained model weights (place locally or download from Colab/Drive)
 models/*.pt
 models/*.onnx
 !models/mta_best.pt
 
-# Synthetic YOLO training data & Ultralytics runs
+# Synthetic YOLO training data, downloaded third-party photos & Ultralytics runs
 data/mta_yolo_synth/
+data/training_photos/
 runs/
 *.pt
 !models/mta_best.pt
@@ -47,3 +45,8 @@ desktop.ini
 !assets/*.jpg
 !configs/*.json
 !configs/*.yaml
+
+# User-specific settings written by the desktop app (must stay below the rules above)
+configs/local_config.yaml
+configs/custom_zones.json
+data/reference_custom.png
