@@ -418,6 +418,11 @@ class HandheldSession:
         self._question_note = note
         return None
 
+    @property
+    def background_boxes(self) -> List[Box]:
+        """Places where a tool has been lying since the background was learned."""
+        return [item.bbox for item in self._background]
+
     def rests_in_background(self, box: Sequence[float]) -> bool:
         """True for a place where something was lying already, whatever it is."""
         return any(overlap(item.bbox, box)[0] >= 0.5 for item in self._background)

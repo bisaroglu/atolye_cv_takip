@@ -4,34 +4,13 @@ from __future__ import annotations
 
 import unittest
 from typing import List
+from unittest import mock
 
 import numpy as np
 
 from src.detectors.tool_classifier import NONE_CLASS, split_columns
 from src.detectors.yolo_detector import YOLODetector, tool_scores
 from src.tool_catalog import CLASS_NAMES
-
-
-class _Values:
-    def __init__(self, values: List[list]) -> None:
-        self._values = np.array(values, np.float32)
-
-    def cpu(self) -> "_Values":
-        return self
-
-    def numpy(self) -> np.ndarray:
-        return self._values
-
-
-class _Finder:
-    """First stage that always returns the same boxes."""
-
-    def __init__(self, corners: List[list]) -> None:
-        self.boxes = type("Boxes", (), {"xyxy": _Values(corners), "conf": _Values([0.9] * len(corners)),
-                                        "__len__": lambda _s: len(corners)})()
-
-    def predict(self, *_a: object, **_k: object) -> list:
-        return [self]
 
 
 class _Classifier:
@@ -45,10 +24,13 @@ class _Classifier:
 
 
 def scan(names: List[str], probs: List[dict], alternatives: bool = False, **settings: float) -> list:
-    detector = object.__new__(YOLODetector)
+    corners = np.array([[100 * k, 0, 100 * k + 80, 80] for k in range(len(probs))], np.float32)
+    with mock.patch.object(YOLODetector, "_load_model"):
+        detector = YOLODetector(free_placement=True)
     detector.none_veto_thresh, detector.min_margin_over_none = settings.get("veto", 0.5), settings.get("margin", 0.0)
     detector.conf_thresh = 0.2
-    detector._model = _Finder([[100 * k, 0, 100 * k + 80, 80] for k in range(len(probs))])
+    detector._model = object()
+    detector._find = lambda *_a: (corners, np.full(len(probs), 0.9), np.zeros(len(probs)))
     detector._classifier = _Classifier(names, probs)
     detector._class_names = dict(enumerate(names[i] for i in detector._classifier.tool_columns))
     return detector.scan(np.zeros((100, 900, 3), np.uint8), alternatives=alternatives)

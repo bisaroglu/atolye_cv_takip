@@ -202,6 +202,7 @@ class AtolyeTakipApp:
 
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
+        self._stream: Optional[CameraStream] = None
         self._running = False
         self._state_note: Optional[tuple] = None
 
@@ -644,6 +645,7 @@ class AtolyeTakipApp:
         stream = CameraStream(
             source=source, target_fps=self.config.target_fps, loop_video=self.config.loop_video, realtime_file=True
         )
+        self._stream = stream
         try:
             if self._hand_mode:
                 self._read_hand_frames(stream, stop)
@@ -771,6 +773,7 @@ class AtolyeTakipApp:
                         free_placement=True,
                         none_veto_thresh=self.config.none_veto_thresh,
                         min_margin_over_none=self.config.min_margin_over_none,
+                        runtime=self.config.runtime,
                     )
                     detector.scan(np.zeros((360, 640, 3), np.uint8))  # the first run is slow, get it over with
                     self.detector = detector
@@ -837,7 +840,9 @@ class AtolyeTakipApp:
             frame, t, now = newest["frame"]  # type: ignore[misc]
             began = time.perf_counter()
             try:
-                found = detector.scan(frame, conf=HAND_SCAN_CONF, alternatives=True)
+                with self._lock:
+                    resting = self._hand.background_boxes if self._hand is not None else []
+                found = detector.scan(frame, conf=HAND_SCAN_CONF, alternatives=True, background=resting, t=t)
                 with self._lock:
                     if self._hand is None:
                         return
@@ -1171,6 +1176,8 @@ class AtolyeTakipApp:
                     status = ("Bağlanıyor…", WARN)
             elif _source_kind(self.config.source) != "file" and time.monotonic() - last_wall > STALL_SEC:
                 status = ("Bağlantı koptu, yeniden deneniyor…", BAD)
+            elif self._stream is not None and self._stream.get_stats().frozen:
+                status = ("Görüntü donmuş, kameraya yeniden bağlanılıyor…", BAD)
             else:
                 status = ("İzleniyor", OK)
         else:

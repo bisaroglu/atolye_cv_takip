@@ -29,6 +29,7 @@ class AppConfig:
     reference_path: str = "data/demo/mta_reference.png"
     detector_mode: str = "roi"
     yolo_weights: str = "models/mta_best.pt"
+    runtime: str = "auto"  # "auto", "torch" or "onnx": what runs the models, see scripts/export_onnx.py
     use_aruco: bool = True
     missing_confirm_sec: float = 3.0
     return_confirm_sec: float = 2.0

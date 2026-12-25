@@ -13,6 +13,8 @@ from typing import Any, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+from src.detectors.onnx_models import OnnxClassifier, choose_weights
+
 CROP_SIZE = 224
 CROP_MARGIN = 1.04  # side of the square crop relative to the longer side of the box
 NONE_CLASS = "none"  # hands, faces, furniture: anything that is not a known tool
@@ -51,13 +53,20 @@ def split_columns(class_names: Sequence[str]) -> Tuple[List[int], Optional[int]]
 
 
 class ToolClassifier:
-    def __init__(self, weights_path: Path) -> None:
-        if not weights_path.is_file():
+    def __init__(self, weights_path: Path, runtime: str = "torch") -> None:
+        self.weights_path = choose_weights(weights_path, runtime)
+        if not self.weights_path.is_file():
             raise FileNotFoundError(f"Alet sınıflandırma modeli bulunamadı: '{weights_path}'.")
-        from ultralytics import YOLO
+        self._onnx: Optional[OnnxClassifier] = None
+        self._model: Any = None
+        if self.weights_path.suffix == ".onnx":
+            self._onnx = OnnxClassifier(self.weights_path)
+            names = self._onnx.names
+        else:
+            from ultralytics import YOLO
 
-        self._model: Any = YOLO(str(weights_path))
-        names = self._model.names
+            self._model = YOLO(str(self.weights_path))
+            names = self._model.names
         self.class_names: List[str] = [names[i] for i in range(len(names))]
         self.tool_columns, self.none_column = split_columns(self.class_names)
 
@@ -66,5 +75,7 @@ class ToolClassifier:
         if not boxes:
             return np.zeros((0, len(self.class_names)), np.float32)
         crops = [crop_square(frame_bgr, (x + w / 2, y + h / 2), CROP_MARGIN * max(w, h)) for x, y, w, h in boxes]
+        if self._onnx is not None:
+            return self._onnx.probabilities(crops)
         results = self._model.predict(crops, imgsz=CROP_SIZE, verbose=False)
         return np.stack([r.probs.data.cpu().numpy() for r in results])
