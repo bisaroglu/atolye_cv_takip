@@ -19,7 +19,7 @@ os.environ.setdefault(
 import numpy as np
 
 from src.detectors.base import BaseDetector
-from src.detectors.tool_classifier import ToolClassifier
+from src.detectors.tool_classifier import MIN_MARGIN_OVER_NONE, NONE_VETO_THRESH, ToolClassifier
 from src.models import DetectionResult, ZoneSpec
 from src.paths import resolve_path
 from src.tool_catalog import display_name
@@ -29,10 +29,6 @@ CLASSIFIER_FILE = "mta_classifier.pt"  # next to the detector weights
 # throws out what is not a tool, but it can never bring back a tool that was not found.
 FINDER_CONF = 0.1
 MAX_TOOLS = 12  # boxes per frame that get classified
-# A box is no candidate at all, whatever its best tool scores, when the classifier says "none" with at
-# least this probability, or when the best tool does not beat "none" by at least the margin.
-NONE_VETO_THRESH = 0.5
-MIN_MARGIN_OVER_NONE = 0.0
 
 
 def _compute_iou_and_containment(

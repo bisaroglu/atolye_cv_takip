@@ -17,6 +17,13 @@ CROP_SIZE = 224
 CROP_MARGIN = 1.04  # side of the square crop relative to the longer side of the box
 NONE_CLASS = "none"  # hands, faces, furniture: anything that is not a known tool
 
+# A box is no candidate at all, whatever its best tool scores, when the classifier says "none" with at
+# least NONE_VETO_THRESH, or when its best tool is not at least MIN_MARGIN_OVER_NONE ahead of "none".
+# The margin is negative on purpose: a doubtful box may still make the app ask, never log. On the replayed
+# showings a margin of 0 threw away the hints that led to a question and one tool was logged wrongly.
+NONE_VETO_THRESH = 0.5
+MIN_MARGIN_OVER_NONE = -0.2
+
 
 def crop_square(image: np.ndarray, center: Tuple[float, float], side: float, size: int = CROP_SIZE) -> np.ndarray:
     """Square cut-out scaled to `size`; parts outside the image are grey."""
