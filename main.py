@@ -544,6 +544,37 @@ def _cmd_aruco_sheet(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_web(args: argparse.Namespace) -> int:
+    from src.web_panel import create_server, lan_addresses, read_state
+
+    cfg = load_config(LOCAL_CONFIG_PATH)
+    log_dir = resolve_path(args.log_dir or cfg.log_dir)
+    logger = EventLogger(log_dir=log_dir, session_name="web")  # creates or updates the tables, then only reading
+    logger.close()
+
+    def state() -> dict:
+        now_cfg = load_config(LOCAL_CONFIG_PATH)  # settings changed in the app count at once
+        return read_state(logger.db_path, now_cfg.overdue_minutes, load_stock(now_cfg.stock), datetime.now())
+
+    try:
+        server = create_server(args.host, args.port, state)
+    except OSError as exc:
+        print(f"[HATA] {args.port} numaralı port açılamadı ({exc}). Başka bir numara deneyin: python main.py web --port 8090")
+        return 1
+    print("Web panosu açık. Aynı Wi-Fi ağındaki telefondan şu adresi açın:")
+    for address in lan_addresses() if args.host in ("0.0.0.0", "") else [args.host]:
+        print(f"  http://{address}:{server.server_port}")
+    print(f"  http://localhost:{server.server_port} (bu bilgisayar)")
+    print("Windows güvenlik duvarı sorarsa özel ağlar için izin verin. Kapatmak için Ctrl+C.", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="atolye_cv_takip",
@@ -605,6 +636,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--date", default=None, help="YYYY-AA-GG")
     p_rep.add_argument("--limit", type=int, default=20)
 
+    # web
+    p_web = sub.add_parser("web", help="Telefondan izlemek için salt okunur web panosunu aç")
+    p_web.add_argument("--port", type=int, default=8080)
+    p_web.add_argument("--host", default="0.0.0.0", help="Yalnızca bu bilgisayardan açılsın isterseniz 127.0.0.1")
+    p_web.add_argument("--log-dir", default=None, help="Kayıt klasörü (varsayılan: uygulamanın kullandığı)")
+
     # aruco-sheet
     p_aru = sub.add_parser("aruco-sheet", help="Yazdırılabilir ArUco işaretçi sayfası üret")
     p_aru.add_argument("--output", default="assets/aruco_markers_sheet.png")
@@ -634,6 +671,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _cmd_calibrate(args)
     if args.command == "report":
         return _cmd_report(args)
+    if args.command == "web":
+        return _cmd_web(args)
     if args.command == "aruco-sheet":
         return _cmd_aruco_sheet(args)
 

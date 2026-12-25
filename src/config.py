@@ -42,6 +42,7 @@ class AppConfig:
     recent_borrowers: List[str] = field(default_factory=list)
     overdue_minutes: float = 120.0  # a tool that is out longer is highlighted; 0 switches this off
     sound: bool = True  # short tones for taken, returned and unsure (Windows only)
+    serial_port: str = ""  # small display (src/hardware_bridge.py): "", "auto" or a port such as "COM3"
     save_feedback: bool = True  # keep close-ups of corrected tools for training
     feedback_dir: str = "data/feedback_captures"
     stock: Dict[str, int] = field(default_factory=dict)  # changes made in the app to configs/inventory_stock.yaml

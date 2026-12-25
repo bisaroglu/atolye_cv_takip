@@ -31,9 +31,12 @@ def _switch(row: ctk.CTkFrame, on: bool) -> ctk.CTkSwitch:
     return switch
 
 
-def open_settings(parent: Any, config: AppConfig, pictures: int, on_save: Callable[[], None]) -> None:
-    """Edits `config` in place when the user saves. `pictures` is the number of stored corrections."""
-    dlg = theme.dialog(parent, "Ayarlar", 520, 420)
+def open_settings(parent: Any, config: AppConfig, pictures: int, display: str, on_save: Callable[[], None]) -> None:
+    """Edits `config` in place when the user saves.
+
+    `pictures` is the number of stored corrections, `display` says how the serial display is doing.
+    """
+    dlg = theme.dialog(parent, "Ayarlar", 520, 520)
     theme.label(dlg, "Ayarlar", 18, bold=True).pack(anchor="w", padx=24, pady=(20, 12))
 
     late = _row(dlg, "Gecikme uyarısı (dakika)", "Daha uzun dışarıda kalan alet kırmızı olur. 0 yazarsanız uyarı kapanır.")
@@ -51,6 +54,10 @@ def open_settings(parent: Any, config: AppConfig, pictures: int, on_save: Callab
              f"Aleti siz seçince elinizin ve aletin resmi bu bilgisayarda saklanır, model bunlarla geliştirilir. Şu an {pictures} resim var."),
         config.save_feedback,
     )
+    screen = _row(dlg, "Harici ekran (seri port)", f"ESP32 / Arduino ekranı yoksa boş bırakın. auto yazarsanız port bulunur. {display}")
+    port = theme.entry(screen, width=80, justify="right")
+    port.insert(0, config.serial_port)
+    port.grid(row=0, column=1, padx=16, pady=(12, 0))
     problem = theme.label(dlg, "", 12, color=BAD)
     problem.pack(anchor="w", padx=24)
 
@@ -63,6 +70,7 @@ def open_settings(parent: Any, config: AppConfig, pictures: int, on_save: Callab
             problem.configure(text="Gecikme için 0 veya daha büyük bir sayı yazın.")
             return
         config.overdue_minutes, config.save_feedback, config.sound = value, bool(learn.get()), bool(tones.get())
+        config.serial_port = port.get().strip()
         dlg.destroy()
         on_save()
 

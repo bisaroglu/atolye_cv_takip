@@ -140,6 +140,41 @@ def _event_from_row(row: sqlite3.Row) -> ItemEvent:
     )
 
 
+def recent_events(conn: sqlite3.Connection, limit: int) -> List[ItemEvent]:
+    """Newest first."""
+    rows = conn.execute(f"SELECT {_EVENT_COLUMNS} FROM events ORDER BY timestamp DESC, id DESC LIMIT ?", (limit,))
+    return [_event_from_row(row) for row in rows]
+
+
+def open_borrows(conn: sqlite3.Connection, note_prefix: str = "") -> List[BorrowRecord]:
+    """Units that are out according to the taken/returned events, oldest first.
+
+    Only events whose notes start with `note_prefix` count, so tools logged by hand are not
+    mixed up with the ones tracked on the board.
+    """
+    rows = conn.execute(
+        """
+        SELECT id, item_id, event_type, timestamp, borrower, record_id FROM events
+        WHERE event_type IN (?, ?) AND substr(notes, 1, ?) = ?
+        ORDER BY timestamp ASC, id ASC
+        """,
+        (EventType.TAKEN.value, EventType.RETURNED.value, len(note_prefix), note_prefix),
+    )
+    out: List[BorrowRecord] = []
+    for row in rows:
+        cls, borrower, record_id = str(row["item_id"]), str(row["borrower"] or ""), str(row["record_id"] or "")
+        if row["event_type"] == EventType.TAKEN.value:
+            taken_at = datetime.fromisoformat(row["timestamp"])
+            out.append(BorrowRecord(record_id or f"db{row['id']}", cls, taken_at, borrower))
+            continue
+        same = [r for r in out if r.class_id == cls]
+        # Events of older versions have no record id: the unit that has been out longest came back
+        match = next((r for r in same if r.record_id == record_id), None) or next(iter(same), None)
+        if match is not None:
+            out.remove(match)
+    return out
+
+
 class EventLogger:
     """Persists inventory events to UTF-8-SIG CSV, SQLite, snapshots, and daily reports."""
 
@@ -398,10 +433,7 @@ class EventLogger:
         with self._lock:
             if self._closed:
                 return []
-            rows = self._conn.execute(
-                f"SELECT {_EVENT_COLUMNS} FROM events ORDER BY timestamp DESC, id DESC LIMIT ?", (lim,)
-            ).fetchall()
-        return [_event_from_row(row) for row in rows]
+            return recent_events(self._conn, lim)
 
     def delete_event(self, event: ItemEvent) -> bool:
         """Remove a wrongly logged event from SQLite and the day's CSV; False if it was not found."""
@@ -426,35 +458,9 @@ class EventLogger:
         return cur.rowcount > 0
 
     def get_open_borrows(self, note_prefix: str = "") -> List[BorrowRecord]:
-        """Units that are out according to the taken/returned events, oldest first.
-
-        Only events whose notes start with `note_prefix` count, so tools logged by hand are not
-        mixed up with the ones tracked on the board.
-        """
+        """Units that are out according to the taken/returned events, see open_borrows."""
         with self._lock:
-            if self._closed:
-                return []
-            rows = self._conn.execute(
-                """
-                SELECT id, item_id, event_type, timestamp, borrower, record_id FROM events
-                WHERE event_type IN (?, ?) AND substr(notes, 1, ?) = ?
-                ORDER BY timestamp ASC, id ASC
-                """,
-                (EventType.TAKEN.value, EventType.RETURNED.value, len(note_prefix), note_prefix),
-            ).fetchall()
-        out: List[BorrowRecord] = []
-        for row in rows:
-            cls, borrower, record_id = str(row["item_id"]), str(row["borrower"] or ""), str(row["record_id"] or "")
-            if row["event_type"] == EventType.TAKEN.value:
-                taken_at = datetime.fromisoformat(row["timestamp"])
-                out.append(BorrowRecord(record_id or f"db{row['id']}", cls, taken_at, borrower))
-                continue
-            same = [r for r in out if r.class_id == cls]
-            # Events of older versions have no record id: the unit that has been out longest came back
-            match = next((r for r in same if r.record_id == record_id), None) or next(iter(same), None)
-            if match is not None:
-                out.remove(match)
-        return out
+            return [] if self._closed else open_borrows(self._conn, note_prefix)
 
     def get_items_out(self, note_prefix: str) -> Dict[str, datetime]:
         """item_id -> when the unit that has been out longest was taken, for every item that is out."""

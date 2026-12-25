@@ -39,6 +39,7 @@ from src.handheld import (
     StockError,
     TransactionMode,
 )
+from src.hardware_bridge import HardwareBridge
 from src.kiosk import Kiosk
 from src.logger import EventLogger
 from src.models import (
@@ -118,6 +119,10 @@ def _source_display(source: Union[str, int]) -> str:
         s = f"{scheme}://{host.rpartition('@')[2]}{slash}{path}"
         return s if len(s) <= 46 else s[:43] + "..."
     return Path(s).name
+
+
+def _count_out(statuses: Dict[str, TrackedItemStatus]) -> int:
+    return sum(len(st.units_out) or st.missing_since is not None for st in statuses.values())
 
 
 class _ToolRow(ctk.CTkFrame):
@@ -217,6 +222,8 @@ class AtolyeTakipApp:
         self.visualizer = FrameVisualizer(show_scores=False, show_hud=False)
         self.logger = EventLogger(log_dir=self.config.log_dir)
         self.sound = SoundPlayer(self.config.sound)
+        self._bridge: Optional[HardwareBridge] = None
+        self._connect_display()
         self._kiosk: Optional[Kiosk] = None
 
         # "Elimdeki alet" mode
@@ -742,8 +749,7 @@ class AtolyeTakipApp:
                     self._latest_detections = dict(detections)
                     self._measured_at = now_dt
                 self._latest_fps = fps_ema
-                if events:
-                    self.sound.play(events[-1].event_type.value)
+                self._announce(events)
                 self._latest_align = ("ArUco" if "aruco" in method.lower() else "ORB") if was_aligned else "yok"
                 if error:
                     self._error = error
@@ -874,10 +880,27 @@ class AtolyeTakipApp:
         if not events:
             return
         self._hand_last = events[-1]
-        self.sound.play(events[-1].event_type.value)
         self._recent_events = (list(reversed(events)) + self._recent_events)[:100]
         self._latest_statuses = self._hand_statuses()
+        self._announce(events)
         self.logger.log_events(events)
+
+    def _announce(self, events: List[ItemEvent]) -> None:
+        """Tone and external display. The tool list already has to show the new state."""
+        if events:
+            self.sound.play(events[-1].event_type.value)
+        if self._bridge is not None:
+            for ev in events:
+                self._bridge.show(_count_out(self._latest_statuses), ev.item_name, ev.event_type.value)
+
+    def _connect_display(self) -> None:
+        """Start, stop or move the link to the external display, as the settings say."""
+        port = self.config.serial_port
+        if self._bridge is not None and self._bridge.port != port:
+            self._bridge.close()
+            self._bridge = None
+        if port and self._bridge is None:
+            self._bridge = HardwareBridge(port)
 
     def _hand_now(self) -> float:
         """Current time on the clock the session was fed with."""
@@ -965,9 +988,12 @@ class AtolyeTakipApp:
     def _open_settings(self) -> None:
         def save() -> None:
             self.sound.enabled = self.config.sound
+            self._connect_display()
             self._save_settings()
 
-        open_settings(self.root, self.config, sum(self.feedback.count().values()), save)
+        bridge = self._bridge
+        display = "" if bridge is None else "Şu an bağlı." if bridge.connected else f"Bağlı değil: {bridge.problem or 'deneniyor'}"
+        open_settings(self.root, self.config, sum(self.feedback.count().values()), display, save)
 
     def _set_stock(self, class_id: str, count: int) -> None:
         shipped = load_stock()
@@ -1217,6 +1243,8 @@ class AtolyeTakipApp:
             self.hand_card.show(hand_view, hand_last, self._running, self._running and self._hand_loading, units)
         if self._still is not None and self.photo_panel.winfo_manager():
             self.photo_panel.refresh(self._still, statuses)
+        if self._bridge is not None:
+            self._bridge.show(_count_out(statuses))
         self._redraw_canvas()
         self._refresh_inventory(statuses, detections, measured)
         self._refresh_events(events)
@@ -1725,6 +1753,8 @@ class AtolyeTakipApp:
         if self._kiosk is not None:
             self._kiosk.close()
         self.sound.close()
+        if self._bridge is not None:
+            self._bridge.close()
         self.logger.close()
         self._save_settings()
         self.root.destroy()

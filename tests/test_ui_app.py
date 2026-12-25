@@ -293,6 +293,32 @@ class SoundAndBoardWindowTests(WindowTestCase):
         self.app._hand_record("makas", EventType.RETURNED)
         self.assertEqual(played, ["ALINDI", "GERI_KONDU"])
 
+    def test_external_display_follows_the_app(self) -> None:
+        shown: List[tuple] = []
+
+        class Display:
+            def __init__(self, port: str) -> None:
+                self.port, self.connected, self.problem = port, True, ""
+
+            def show(self, *args: Any) -> None:
+                if not shown or shown[-1] != args:
+                    shown.append(args)
+
+            def close(self) -> None:
+                shown.append(("kapandı", self.port))
+
+        with mock.patch.object(self.ui_app, "HardwareBridge", Display):
+            self.app.config.serial_port = "COM3"
+            self.app._connect_display()
+            self.app._connect_display()  # nothing changed, so the link stays
+            event = self.app._hand_record("makas", EventType.TAKEN)
+            self.pump(0.1)
+            self.app._undo_event(event)
+            self.pump(0.1)
+            self.app.config.serial_port = ""
+            self.app._connect_display()
+        self.assertEqual(shown, [(1, "Makas", "ALINDI"), (1,), (0,), ("kapandı", "COM3")])
+
 
 class PersonWindowTests(WindowTestCase):
     def type_name(self, name: str) -> None:
