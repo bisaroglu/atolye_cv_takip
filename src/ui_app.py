@@ -22,12 +22,29 @@ from src import theme
 from src.alignment import BoardAligner
 from src.calibrator import run_calibrator
 from src.camera import CameraStream
-from src.config import AppConfig, load_config, load_zones, save_config
+from src.config import AppConfig, load_config, load_stock, load_zones, save_config
 from src.detectors import BaseDetector, YOLODetector, create_detector
 from src.hand_panel import HandCard, pick_tool, tool_image
-from src.handheld import HAND_NOTE, HAND_SCAN_CONF, HandheldSession, HandView
+from src.handheld import (
+    HAND_NOTE,
+    HAND_SCAN_CONF,
+    MANUAL_NOTE,
+    HandheldSession,
+    HandPhase,
+    HandView,
+    StockError,
+    TransactionMode,
+)
 from src.logger import EventLogger
-from src.models import DetectionResult, EventType, ItemEvent, ItemState, TrackedItemStatus, ZoneSpec
+from src.models import (
+    BorrowRecord,
+    DetectionResult,
+    EventType,
+    ItemEvent,
+    ItemState,
+    TrackedItemStatus,
+    ZoneSpec,
+)
 from src.palette import (
     BAD,
     BAD_BG,
@@ -60,6 +77,7 @@ from src.paths import (
     to_project_relative,
     write_image,
 )
+from src.stock_panel import DirectionBar, open_stock_dialog, unit_text
 from src.tool_catalog import CLASS_NAMES, display_name
 from src.tracker import InventoryTracker
 from src.visualizer import FrameVisualizer
@@ -94,7 +112,13 @@ def _source_display(source: Union[str, int]) -> str:
 class _ToolRow(ctk.CTkFrame):
     """One tool in the inventory list; widgets are only touched when their value changes."""
 
-    def __init__(self, parent: ctk.CTkBaseClass, name: str, picture: Optional[ctk.CTkImage] = None) -> None:
+    def __init__(
+        self,
+        parent: ctk.CTkBaseClass,
+        name: str,
+        picture: Optional[ctk.CTkImage] = None,
+        on_click: Optional[Callable[[], None]] = None,
+    ) -> None:
         super().__init__(parent, fg_color="transparent", corner_radius=8)
         self.grid_columnconfigure(1, weight=1)
         self._cache: tuple = ()
@@ -110,6 +134,10 @@ class _ToolRow(ctk.CTkFrame):
         self.score = theme.label(self, "", 12, color=MUTED, anchor="e")
         self.score.grid(row=0, column=2, rowspan=2, padx=(8, 12))
         self.bar = ctk.CTkProgressBar(self, height=3, width=64, corner_radius=2, fg_color=LINE, progress_color=WARN)
+        if on_click is not None:
+            for widget in (self, *self.winfo_children()):
+                widget.bind("<Button-1>", lambda _e: on_click())
+                widget.configure(cursor="hand2")
 
     def show(self, dot: str, text: str, text_color: str, score: str, bg: str, progress: Optional[float]) -> None:
         new = (dot, text, text_color, score, bg, progress)
@@ -143,6 +171,7 @@ class AtolyeTakipApp:
         self.config = config if config is not None else load_config(self.config_path)
 
         theme.setup()
+        tool_image.cache_clear()  # pictures belong to the window they were first shown in
         self.root = ctk.CTk(fg_color=BG)
         self.root.title("Atölye CV Takip")
         self.root.geometry("1380x820")
@@ -178,6 +207,8 @@ class AtolyeTakipApp:
 
         # "Elimdeki alet" mode
         self._hand: Optional[HandheldSession] = None
+        self._stock = load_stock(self.config.stock)
+        self._direction = TransactionMode.AUTO
         self._hand_view: Optional[HandView] = None
         self._hand_last: Optional[ItemEvent] = None
         self._hand_loading = False
@@ -328,7 +359,9 @@ class AtolyeTakipApp:
         self.info_lbl.grid(row=1, column=0, sticky="ew", padx=14, pady=6)
         center.bind("<Configure>", self._fit_video_height)
 
-        self.hand_card = HandCard(center, self._hand_choose, self._hand_undo, self._hand_correct, self._hand_pick)
+        self.hand_card = HandCard(
+            center, self._hand_choose, self._hand_undo, self._hand_correct, self._hand_pick, self._hand_answer
+        )
 
         events = theme.panel(center)
         events.grid(row=2, column=0, sticky="nsew", pady=(16, 0))
@@ -357,9 +390,18 @@ class AtolyeTakipApp:
         )
 
     def _build_inventory(self, main: ctk.CTkFrame) -> None:
-        inv = theme.panel(main, width=330)
-        inv.grid(row=1, column=1, sticky="ns")
-        inv.grid_propagate(False)
+        column = ctk.CTkFrame(main, width=340, fg_color="transparent")
+        column.grid(row=1, column=1, sticky="ns")
+        column.grid_propagate(False)
+        column.grid_columnconfigure(0, weight=1)
+        column.grid_rowconfigure(1, weight=1)
+        self.transaction = theme.panel(column)
+        self.transaction.grid(row=0, column=0, sticky="ew", pady=(0, 16))
+        self.direction_bar = DirectionBar(self.transaction, self._set_direction)
+        self.direction_bar.pack(fill="x", padx=14, pady=(10, 14))
+
+        inv = theme.panel(column)
+        inv.grid(row=1, column=0, sticky="nsew")
         inv.grid_columnconfigure(0, weight=1)
         inv.grid_rowconfigure(3, weight=1)
 
@@ -444,17 +486,19 @@ class AtolyeTakipApp:
             self.board_tools.pack_forget()
             self.hand_tools.pack(fill="x")
             self.hand_card.grid(row=1, column=0, sticky="ew", pady=(16, 0))
+            self.transaction.grid()
         else:
             self.hand_tools.pack_forget()
             self.board_tools.pack(fill="x")
             self.hand_card.grid_remove()
+            self.transaction.grid_remove()
         self.mode_menu.set(MODE_LABELS.get(self.config.detector_mode, self.config.detector_mode))
 
     def _load_hand_assets(self) -> None:
         """No board and no reference: the only state is which tools were taken out."""
         self.zones, self.ref_bgr, self.tracker, self.detector = [], None, None, None
         self._hand_last = None
-        self._hand = HandheldSession(self.logger.get_items_out(HAND_NOTE))
+        self._hand = self._new_session(self.logger.get_open_borrows(HAND_NOTE))
         with self._lock:
             self._latest_statuses = self._hand_statuses()
             self._latest_detections = {}
@@ -464,20 +508,25 @@ class AtolyeTakipApp:
         self._rebuild_rows()
         self._show_source()
 
+    def _new_session(self, borrowed: List[BorrowRecord]) -> HandheldSession:
+        return HandheldSession(borrowed, stock=self._stock, mode=self._direction)
+
     def _hand_statuses(self) -> Dict[str, TrackedItemStatus]:
         """The tool list in the same form the board modes use, so reports and checks work for both."""
-        out = self._hand.out_since if self._hand is not None else {}
-        return {
-            cls: TrackedItemStatus(
+        statuses = {}
+        for cls in CLASS_NAMES:
+            out = self._hand.units_out(cls) if self._hand is not None else []
+            statuses[cls] = TrackedItemStatus(
                 item_id=cls,
                 name=display_name(cls),
                 bbox=(0, 0, 1, 1),
-                state=ItemState.MISSING if cls in out else ItemState.PRESENT,
+                state=ItemState.MISSING if out else ItemState.PRESENT,
                 confidence=1.0,
-                missing_since=out.get(cls),
+                missing_since=out[0].taken_at if out else None,
+                stock_count=self._stock.get(cls, 1),
+                units_out=out,
             )
-            for cls in CLASS_NAMES
-        }
+        return statuses
 
     def _reset_tracker(self) -> None:
         if self._hand_mode:
@@ -771,9 +820,65 @@ class AtolyeTakipApp:
                     return
                 event = self._hand.choose(class_id, self._hand_now(), datetime.now().replace(microsecond=0))
                 self._hand_view = self._hand.view
-                self._record_hand_events([event])
+                self._record_hand_events([event] if event else [])
         except Exception as exc:
             messagebox.showerror("Kaydedilemedi", str(exc), parent=self.root)
+
+    def _hand_answer(self, kind: Optional[EventType]) -> None:
+        """The user says whether the tool on the card goes out or comes back; None logs nothing."""
+        try:
+            with self._lock:
+                if self._hand is None:
+                    return
+                event = self._hand.answer(kind, datetime.now().replace(microsecond=0))
+                self._hand_view = self._hand.view
+                self._record_hand_events([event] if event else [])
+        except Exception as exc:
+            messagebox.showerror("Kaydedilemedi", str(exc), parent=self.root)
+
+    def _hand_record(self, class_id: str, kind: EventType, record_id: Optional[str] = None) -> bool:
+        """Log one unit from a button. False if the stock did not allow it."""
+        try:
+            with self._lock:
+                if self._hand is None:
+                    return False
+                now = datetime.now().replace(microsecond=0)
+                self._record_hand_events([self._hand.record(class_id, kind, now, MANUAL_NOTE, record_id=record_id)])
+        except StockError as exc:
+            messagebox.showinfo("Kaydedilmedi", str(exc), parent=self.root)
+            return False
+        except Exception as exc:
+            messagebox.showerror("Kaydedilemedi", str(exc), parent=self.root)
+            return False
+        return True
+
+    def _set_direction(self, mode: TransactionMode) -> None:
+        self._direction = mode
+        with self._lock:
+            if self._hand is not None:
+                self._hand.mode = mode
+
+    def _set_stock(self, class_id: str, count: int) -> None:
+        shipped = load_stock()
+        if count == shipped[class_id]:
+            self.config.stock.pop(class_id, None)
+        else:
+            self.config.stock[class_id] = count
+        with self._lock:
+            self._stock = load_stock(self.config.stock)
+            if self._hand is not None:
+                self._hand.stock = self._stock
+            self._latest_statuses = self._hand_statuses()
+        self._save_settings()
+
+    def _open_stock(self, class_id: str) -> None:
+        open_stock_dialog(
+            self.root,
+            lambda: self._latest_statuses[class_id],
+            lambda count: self._set_stock(class_id, count),
+            lambda: self._hand_record(class_id, EventType.TAKEN),
+            lambda unit: self._hand_record(class_id, EventType.RETURNED, unit.record_id),
+        )
 
     def _hand_undo(self) -> bool:
         with self._lock:
@@ -791,6 +896,11 @@ class AtolyeTakipApp:
         return True
 
     def _hand_correct(self) -> None:
+        with self._lock:
+            view = self._hand_view
+        if view is not None and view.phase == HandPhase.DIRECTION:  # nothing is logged yet
+            self._hand_pick()
+            return
         wrong = self._hand_last
 
         def replace(class_id: str) -> None:
@@ -806,8 +916,7 @@ class AtolyeTakipApp:
 
     def _relearn_background(self) -> None:
         with self._lock:
-            out = self._hand.out_since if self._hand is not None else {}
-            self._hand = HandheldSession(out)
+            self._hand = self._new_session(self._hand.borrowed if self._hand is not None else [])
             self._hand_view = None
 
     def _try_photo(self) -> None:
@@ -892,7 +1001,11 @@ class AtolyeTakipApp:
         self._set_text(self.info_lbl, info, MUTED)
 
         if self._hand_mode:
-            self.hand_card.show(hand_view, hand_last, self._running, self._running and self._hand_loading)
+            units = ""
+            if hand_last is not None and hand_last.item_id in statuses:
+                st = statuses[hand_last.item_id]
+                units = f"{len(st.units_out)} / {st.stock_count} dışarıda" if st.stock_count > 1 else ""
+            self.hand_card.show(hand_view, hand_last, self._running, self._running and self._hand_loading, units)
         self._redraw_canvas()
         self._refresh_inventory(statuses, detections, measured)
         self._refresh_events(events)
@@ -917,7 +1030,10 @@ class AtolyeTakipApp:
         for row in self._rows.values():
             row.destroy()
         if self._hand_mode:
-            self._rows = {c: _ToolRow(self.tool_list, display_name(c), tool_image(c, 36)) for c in CLASS_NAMES}
+            self._rows = {
+                c: _ToolRow(self.tool_list, display_name(c), tool_image(c, 36), lambda c=c: self._open_stock(c))
+                for c in CLASS_NAMES
+            }
         else:
             self._rows = {z.item_id: _ToolRow(self.tool_list, z.name) for z in self.zones}
         self._row_order = []
@@ -934,8 +1050,10 @@ class AtolyeTakipApp:
             self._set_text(self.count_lbl, f"{total} alet", TEXT)
             self._set_text(self.count_sub, "İzleme henüz başlamadı", MUTED)
         elif self._hand_mode:
-            self._set_text(self.count_lbl, f"{len(missing)} dışarıda" if missing else "Hepsi yerinde", WARN if missing else TEXT)
-            self._set_text(self.count_sub, f"{total} çeşidin {total - len(missing)} tanesi yerinde", MUTED)
+            units = sum(s.stock_count for s in statuses.values())
+            out = sum(len(s.units_out) for s in statuses.values())
+            self._set_text(self.count_lbl, f"{out} dışarıda" if out else "Hepsi yerinde", WARN if out else TEXT)
+            self._set_text(self.count_sub, f"{units} adedin {units - out} tanesi yerinde", MUTED)
         elif missing:
             self._set_text(self.count_lbl, f"{len(missing)} eksik", BAD)
             self._set_text(self.count_sub, f"{total} aletin {total - len(missing)} tanesi yerinde", MUTED)
@@ -953,8 +1071,8 @@ class AtolyeTakipApp:
                 continue
             color, text = STATE_STYLE[st.state]
             if self._hand_mode:
-                color, text = (WARN, "Dışarıda") if st.missing_since else (LINE, "Yerinde")
-            if st.state == ItemState.MISSING and st.missing_since:
+                color, text = WARN if st.units_out else LINE, unit_text(st, now)
+            elif st.state == ItemState.MISSING and st.missing_since:
                 text = f"{text}, {format_duration((now - st.missing_since).total_seconds())}"
             score = detections[item_id].present_score if item_id in detections else st.confidence
             pending = st.state in (ItemState.SUSPECT_MISSING, ItemState.SUSPECT_RETURNED)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from textwrap import fill
-from typing import Any, Callable, List, Optional, Sequence
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import customtkinter as ctk
 from PIL import Image
@@ -37,10 +37,13 @@ class HandCard(ctk.CTkFrame):
         on_undo: Callable[[], None],
         on_correct: Callable[[], None],
         on_other: Callable[[], None],
+        on_direction: Callable[[Optional[EventType]], None],
     ) -> None:
         super().__init__(parent, fg_color=PANEL, corner_radius=12)
         self._on_choose = on_choose
         self._on_other = on_other
+        self._on_correct = on_correct
+        self._on_direction = on_direction
         self._shown: tuple = ()
         self.grid_columnconfigure(1, weight=1)
 
@@ -65,9 +68,14 @@ class HandCard(ctk.CTkFrame):
         for lbl in (self.title, self.detail):
             lbl.configure(wraplength=max(160, int(room)))
 
-    def show(self, view: Optional[HandView], last: Optional[ItemEvent], running: bool, loading: bool) -> None:
-        """Update the card; widgets are only touched when the content changes."""
-        state = self._describe(view, last, running, loading)
+    def show(
+        self, view: Optional[HandView], last: Optional[ItemEvent], running: bool, loading: bool, units: str = ""
+    ) -> None:
+        """Update the card; widgets are only touched when the content changes.
+
+        `units` is the stock state of the last logged tool, e.g. "2 / 4 dışarıda".
+        """
+        state = self._describe(view, last, running, loading, units)
         progress = state[-1]
         if state[:-1] != self._shown[:-1]:
             self._apply(*state)
@@ -76,16 +84,19 @@ class HandCard(ctk.CTkFrame):
         self._shown = state
 
     @staticmethod
-    def _describe(view: Optional[HandView], last: Optional[ItemEvent], running: bool, loading: bool) -> tuple:
-        """(picture, title, title colour, detail, detail colour, background, choices, actions, progress)"""
+    def _describe(
+        view: Optional[HandView], last: Optional[ItemEvent], running: bool, loading: bool, units: str
+    ) -> tuple:
+        """(picture, title, title colour, detail, detail colour, background, buttons, actions, progress)"""
 
-        def result(ev: ItemEvent, note: str) -> tuple:
+        def result(ev: ItemEvent) -> tuple:
             returned = ev.event_type == EventType.RETURNED
             word = "Geri kondu" if returned else "Alındı"
             detail = f"{word}, saat {ev.timestamp:%H:%M:%S}"
             if returned and ev.duration_sec is not None:
                 detail += f", {format_duration(ev.duration_sec)} dışarıdaydı"
-            return (ev.item_id, ev.item_name, TEXT, detail + note, OK if returned else WARN,
+            detail += "".join(f", {part}" for part in (ev.borrower, units) if part)
+            return (ev.item_id, ev.item_name, TEXT, detail, OK if returned else WARN,
                     OK_BG if returned else OUT_BG, (), True, None)
 
         def plain(title: str, detail: str, progress: Optional[float] = None) -> tuple:
@@ -97,28 +108,32 @@ class HandCard(ctk.CTkFrame):
             return plain("Görüntü bekleniyor", "Kamera açılınca arka plan öğrenilir.")
         if view is None or not running:
             if last is not None:
-                return result(last, "")
+                return result(last)
             return plain("Kamerayı başlatın", "Başlat'a basın, sonra bir aleti kameraya gösterin.")
         if view.phase == HandPhase.LEARNING:
             return plain("Arka plan öğreniliyor", "Bir an için elinizde alet tutmayın.", round(view.progress, 2))
         if view.phase == HandPhase.UNSURE:
             return ("", "Emin değilim", TEXT, "Aleti biraz çevirin ya da doğrusunu seçin.", MUTED, PANEL,
-                    tuple(view.choices), False, None)
+                    (*(("choose", c) for c in view.choices), ("other", "Başka")), False, None)
+        if view.phase == HandPhase.DIRECTION and view.class_id:
+            buttons = [("direction", kind.value) for kind in view.directions]
+            return (view.class_id, display_name(view.class_id), TEXT, view.message, WARN, PANEL,
+                    (*buttons, ("direction", ""), ("correct", "Yanlış alet")), False, None)
         if view.phase == HandPhase.LOOKING and view.class_id:
             return (view.class_id, f"{display_name(view.class_id)}?", TEXT, "Bakıyorum, sabit tutun.", MUTED, PANEL, (),
                     False, round(view.progress, 2))
         if view.phase == HandPhase.LOGGED and view.class_id:
             if view.event is not None:
-                return result(view.event, "")
+                return result(view.event)
             return (view.class_id, display_name(view.class_id), TEXT, "Bu gösterim için kayıt yok.", MUTED, PANEL, (),
                     False, None)
         if last is not None:
-            return result(last, "")
+            return result(last)
         return plain("Bir alet gösterin", "Tanınınca kendiliğinden kaydedilir.")
 
     def _apply(
         self, picture: str, title: str, title_color: str, detail: str, detail_color: str, background: str,
-        choices: Sequence[str], actions: bool, progress: Optional[float],
+        buttons: Sequence[Tuple[str, str]], actions: bool, progress: Optional[float],
     ) -> None:
         self.configure(fg_color=background)
         image = tool_image(picture, 104) if picture else theme.icon("hand", MUTED, 54)
@@ -139,15 +154,27 @@ class HandCard(ctk.CTkFrame):
 
         for child in self.choices.winfo_children():
             child.destroy()
-        if choices:
-            for cls in choices:
-                button = theme.button(self.choices, display_name(cls), lambda c=cls: self._on_choose(c), height=44)
-                button.configure(image=tool_image(cls, 34), compound="left")
-                button.pack(side="left", padx=(0, 8))
-            theme.button(self.choices, "Başka", self._on_other, height=44, width=80).pack(side="left")
+        if buttons:
+            for kind, value in buttons:
+                self._add_button(kind, value)
             self.choices.grid(row=2, column=1, sticky="nw", padx=(8, 12), pady=(8, 12))
         else:
             self.choices.grid_remove()
+
+
+    def _add_button(self, kind: str, value: str) -> None:
+        if kind == "choose":
+            button = theme.button(self.choices, display_name(value), lambda: self._on_choose(value), height=44)
+            button.configure(image=tool_image(value, 34), compound="left")
+        elif kind == "direction":
+            event = EventType(value) if value else None
+            text = {EventType.TAKEN: "Alındı", EventType.RETURNED: "Geri kondu", None: "Kaydetme"}[event]
+            style = "primary" if event is not None else "secondary"
+            button = theme.button(self.choices, text, lambda: self._on_direction(event), style, height=44, width=100)
+        else:
+            command = self._on_correct if kind == "correct" else self._on_other
+            button = theme.button(self.choices, value, command, height=44, width=80)
+        button.pack(side="left", padx=(0, 8))
 
 
 def pick_tool(parent: Any, title: str, hint: str, on_pick: Callable[[str], None]) -> None:

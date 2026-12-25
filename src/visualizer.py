@@ -146,7 +146,7 @@ class FrameVisualizer:
         name, score = display_name(view.class_id or ""), f"%{round(view.confidence * 100)}"
         if view.phase == HandPhase.UNSURE:
             name, score = "Emin değilim", ""
-        elif view.event is not None and view.event.notes == MANUAL_NOTE:
+        elif view.event is not None and view.event.notes.startswith(MANUAL_NOTE):
             score = ""
         self._draw_tag(
             draw, box, name, score, hex_to_rgb(color), ts, w, h, 0,

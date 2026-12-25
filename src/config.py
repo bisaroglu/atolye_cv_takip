@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, fields
+import logging
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import yaml
 
 from src.models import ZoneSpec
+from src.paths import resolve_path
+from src.tool_catalog import CLASS_NAMES
+
+STOCK_FILE = "configs/inventory_stock.yaml"
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -27,6 +34,7 @@ class AppConfig:
     log_dir: str = "data/logs"
     target_fps: float = 15.0
     loop_video: bool = False
+    stock: Dict[str, int] = field(default_factory=dict)  # changes made in the app to configs/inventory_stock.yaml
 
 
 _CONFIG_FIELDS = {f.name for f in fields(AppConfig)}
@@ -127,7 +135,31 @@ def load_config(path: Optional[Union[str, Path]] = None) -> AppConfig:
     if "target_fps" in filtered:
         filtered["target_fps"] = float(filtered["target_fps"])
 
+    if "stock" in filtered:
+        filtered["stock"] = _stock_counts(filtered["stock"])
+
     return AppConfig(**filtered)
+
+
+def _stock_counts(raw: Any) -> Dict[str, int]:
+    """Whole numbers from 1 up for known tools; anything else is ignored with a warning."""
+    counts: Dict[str, int] = {}
+    for cls, value in (raw.items() if isinstance(raw, dict) else ()):
+        if cls in CLASS_NAMES and isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+            counts[cls] = value
+        else:
+            logger.warning("Stok adedi atlandı (tanınmayan alet veya geçersiz sayı): %s: %r", cls, value)
+    return counts
+
+
+def load_stock(overrides: Optional[Dict[str, int]] = None, path: Union[str, Path] = STOCK_FILE) -> Dict[str, int]:
+    """How many units of every tool the workshop owns: the stock file, then the user's own changes."""
+    stock_path = resolve_path(path)
+    data = yaml.safe_load(stock_path.read_text(encoding="utf-8")) if stock_path.is_file() else None
+    data = data if isinstance(data, dict) else {}
+    default = data.get("default", 1)
+    default = default if isinstance(default, int) and default >= 1 else 1
+    return {**dict.fromkeys(CLASS_NAMES, default), **_stock_counts(data.get("stock_count")), **_stock_counts(overrides)}
 
 
 def save_config(cfg: AppConfig, path: Union[str, Path]) -> Path:

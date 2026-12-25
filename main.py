@@ -14,9 +14,9 @@ import numpy as np
 
 from src.alignment import BoardAligner, generate_aruco_sheet
 from src.camera import CameraStream
-from src.config import AppConfig, load_config, load_zones
+from src.config import AppConfig, load_config, load_stock, load_zones
 from src.detectors import create_detector
-from src.handheld import HAND_NOTE, HAND_SCAN_CONF, HandheldSession
+from src.handheld import HAND_NOTE, HAND_SCAN_CONF, HandheldSession, HandPhase, TransactionMode
 from src.logger import EventLogger
 from src.models import DetectionResult, ItemEvent, ItemState, TrackedItemStatus
 from src.palette import EVENT_STYLE
@@ -281,6 +281,7 @@ def _run_hand_pipeline(
     output_video: Optional[Path] = None,
     realtime_file: bool = False,
     target_fps: float = 15.0,
+    direction: str = "auto",
 ) -> int:
     """Log the tools a person holds up to the camera, without the desktop window."""
     from src.detectors import YOLODetector
@@ -298,14 +299,18 @@ def _run_hand_pipeline(
         return 1
 
     logger = EventLogger(log_dir=log_dir, session_name="cli_hand")
-    session = HandheldSession(logger.get_items_out(HAND_NOTE))
+    session = HandheldSession(
+        logger.get_open_borrows(HAND_NOTE),
+        stock=load_stock(load_config(LOCAL_CONFIG_PATH).stock),
+        mode=TransactionMode(direction),
+    )
     visualizer = FrameVisualizer()
     stream = CameraStream(source=source, target_fps=target_fps, loop_video=False, realtime_file=realtime_file)
     base = datetime.now().replace(microsecond=0)
     writer: Optional[cv2.VideoWriter] = None
     events: List[ItemEvent] = []
     preview: Optional[np.ndarray] = None
-    frames, t0 = 0, time.perf_counter()
+    frames, t0, asked = 0, time.perf_counter(), False
     try:
         stream.start()
         while max_frames is None or frames < max_frames:
@@ -317,6 +322,10 @@ def _run_hand_pipeline(
                 logger.log_events([event])
                 events.append(event)
                 print(f"  {event.timestamp:%H:%M:%S}  {EVENT_STYLE[event.event_type][1]:<11} {event.item_name}")
+            if session.view.phase == HandPhase.DIRECTION and not asked:
+                name = display_name(session.view.class_id or "")
+                print(f"  {now:%H:%M:%S}  Kaydedilmedi {name}: {session.view.message} --direction take veya return kullanın.")
+            asked = session.view.phase == HandPhase.DIRECTION
             rendered = visualizer.render_hand(frame, session.view)
             if preview is None or session.view.event is not None:
                 preview = rendered
@@ -343,7 +352,7 @@ def _run_hand_pipeline(
         write_image(save_preview, preview)
         print(f"[OK] Önizleme kaydedildi: {save_preview}")
     print(f"[OK] {frames} kare işlendi, {len(events)} olay kaydedildi ({frames / (time.perf_counter() - t0):.1f} FPS)")
-    out = ", ".join(display_name(c) for c in session.out_since) or "yok"
+    out = ", ".join(f"{display_name(c)} ({len(session.units_out(c))} adet)" for c in session.out_since) or "yok"
     print(f"[OK] Şu an dışarıda: {out}")
     return 0
 
@@ -426,6 +435,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             save_preview=resolve_path(args.save_preview) if args.save_preview else None,
             output_video=resolve_path(args.output_video) if args.output_video else None,
             realtime_file=args.realtime,
+            direction=args.direction,
         )
     return _run_pipeline(
         source=src,
@@ -543,6 +553,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--reference", default="data/demo/mta_reference.png")
     p_run.add_argument("--mode", choices=GUI_MODES, default="roi")
     p_run.add_argument("--yolo-weights", default="models/mta_best.pt")
+    p_run.add_argument(
+        "--direction", choices=[m.value for m in TransactionMode], default="auto",
+        help="hand modu: auto (al/iade sırayla), take (hep alış), return (hep iade)",
+    )
     p_run.add_argument("--no-aruco", action="store_true")
     p_run.add_argument("--no-display", action="store_true")
     p_run.add_argument("--realtime", action="store_true")
