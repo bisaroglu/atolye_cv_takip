@@ -40,6 +40,8 @@ class AppConfig:
     borrower: str = ""  # person or bench that takes the next tool
     recent_borrowers: List[str] = field(default_factory=list)
     overdue_minutes: float = 120.0  # a tool that is out longer is highlighted; 0 switches this off
+    save_feedback: bool = True  # keep close-ups of corrected tools for training
+    feedback_dir: str = "data/feedback_captures"
     stock: Dict[str, int] = field(default_factory=dict)  # changes made in the app to configs/inventory_stock.yaml
 
 
@@ -134,6 +136,8 @@ def load_config(path: Optional[Union[str, Path]] = None) -> AppConfig:
         filtered["use_aruco"] = bool(filtered["use_aruco"])
     if "loop_video" in filtered:
         filtered["loop_video"] = bool(filtered["loop_video"])
+    if "save_feedback" in filtered:
+        filtered["save_feedback"] = bool(filtered["save_feedback"])
     if "missing_confirm_sec" in filtered:
         filtered["missing_confirm_sec"] = float(filtered["missing_confirm_sec"])
     if "return_confirm_sec" in filtered:

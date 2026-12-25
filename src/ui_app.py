@@ -11,7 +11,7 @@ import tkinter as tk
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 from uuid import uuid4
 
 import customtkinter as ctk
@@ -26,6 +26,7 @@ from src.calibrator import run_calibrator
 from src.camera import CameraStream
 from src.config import AppConfig, load_config, load_stock, load_zones, save_config
 from src.detectors import BaseDetector, YOLODetector, create_detector
+from src.feedback import CloseUp, FeedbackStore, ShowingRecorder, close_up
 from src.hand_panel import HandCard, pick_tool, tool_image
 from src.handheld import (
     HAND_NOTE,
@@ -218,6 +219,9 @@ class AtolyeTakipApp:
         self._direction = TransactionMode.AUTO
         self._board_units: Dict[str, BorrowRecord] = {}  # board modes: who took the missing tools
         self._hand_view: Optional[HandView] = None
+        self.feedback = FeedbackStore(self.config.feedback_dir)
+        self._recorder = ShowingRecorder()
+        self._saved: Tuple[Optional[ItemEvent], List[Path]] = (None, [])  # pictures of the last correction
         self._hand_last: Optional[ItemEvent] = None
         self._hand_loading = False
         self._waiting_since = 0.0  # when the current source was opened
@@ -226,6 +230,7 @@ class AtolyeTakipApp:
         self._still: Optional[PhotoCheck] = None  # photo on the canvas instead of the camera
         self._still_done: Optional[tuple] = None  # (photo, error) handed over by the analysis thread
         self._still_size = (0, 0)
+        self._still_thread: Optional[threading.Thread] = None
         self._model_lock = threading.Lock()
 
         self._photo: Optional[ImageTk.PhotoImage] = None
@@ -377,7 +382,9 @@ class AtolyeTakipApp:
             center, self._hand_choose, self._hand_undo, self._hand_correct, self._hand_pick, self._hand_answer
         )
 
-        self.photo_panel = PhotoPanel(center, self._photo_record, self._photo_undo, self._close_photo)
+        self.photo_panel = PhotoPanel(
+            center, self._photo_record, self._photo_undo, self._photo_correct, self._close_photo
+        )
 
         events = theme.panel(center)
         self._events_panel = events
@@ -835,6 +842,7 @@ class AtolyeTakipApp:
                     if self._hand is None:
                         return
                     events = self._hand.update(found, t, now)
+                    self._recorder.watch(frame, self._hand, found, detector.last_boxes, events, t)
                     self._hand_view = self._hand.view
                     self._hand_clock = (t, time.perf_counter())
                     self._record_hand_events(events)
@@ -860,7 +868,13 @@ class AtolyeTakipApp:
         return t + (time.perf_counter() - wall)
 
     def _hand_choose(self, class_id: str) -> None:
-        """The user says which tool it is."""
+        """The answer to "Emin değilim"."""
+        with self._lock:
+            views = self._recorder.of_question()
+        self._correct_to(class_id, "emin değildi", views)
+
+    def _correct_to(self, class_id: str, reason: str, views: List[CloseUp], logged_as: Optional[str] = None) -> None:
+        """The user says which tool it is: log it and keep the pictures for training."""
         try:
             with self._lock:
                 if self._hand is None:
@@ -870,6 +884,19 @@ class AtolyeTakipApp:
                 self._record_hand_events([event] if event else [])
         except Exception as exc:
             messagebox.showerror("Kaydedilemedi", str(exc), parent=self.root)
+            return
+        paths = self._keep_pictures(class_id, views, reason, logged_as)
+        if event is not None:
+            with self._lock:
+                self._recorder.remember(event, views)
+            self._saved = (event, paths)
+
+    def _keep_pictures(
+        self, class_id: str, views: List[CloseUp], reason: str, logged_as: Optional[str] = None
+    ) -> List[Path]:
+        if not views or not self.config.save_feedback:
+            return []
+        return self.feedback.save(class_id, views, reason, logged_as)
 
     def _hand_answer(self, kind: Optional[EventType]) -> None:
         """The user says whether the tool on the card goes out or comes back; None logs nothing."""
@@ -919,11 +946,7 @@ class AtolyeTakipApp:
         self._save_settings()
 
     def _open_settings(self) -> None:
-        def save(overdue_minutes: float) -> None:
-            self.config.overdue_minutes = overdue_minutes
-            self._save_settings()
-
-        open_settings(self.root, self.config, save)
+        open_settings(self.root, self.config, sum(self.feedback.count().values()), self._save_settings)
 
     def _set_stock(self, class_id: str, count: int) -> None:
         shipped = load_stock()
@@ -959,6 +982,9 @@ class AtolyeTakipApp:
                 self._hand_last = None
             self._recent_events = [e for e in self._recent_events if e is not event]
             self._latest_statuses = self._hand_statuses()
+        if self._saved[0] is event:  # the user named the tool and takes that back: do not learn it
+            self.feedback.discard(self._saved[1])
+            self._saved = (None, [])
         try:
             self.logger.delete_event(event)
         except Exception as exc:
@@ -967,26 +993,31 @@ class AtolyeTakipApp:
 
     def _hand_correct(self) -> None:
         with self._lock:
-            view = self._hand_view
+            view, wrong = self._hand_view, self._hand_last
+            views, shown = self._recorder.of_question(), self._recorder.of_event(wrong)
         if view is not None and view.phase == HandPhase.DIRECTION:  # nothing is logged yet
-            self._hand_pick()
+            pick_tool(self.root, "Doğru aleti seçin", "Seçtiğiniz alet kaydedilir.",
+                      lambda class_id: self._correct_to(class_id, "yanlış alet", views, view.class_id))
             return
-        wrong = self._hand_last
 
         def replace(class_id: str) -> None:
             if wrong is not None and self._hand_last is wrong and class_id != wrong.item_id:
                 self._hand_undo()
-                self._hand_choose(class_id)
+                self._correct_to(class_id, "yanlış alet", shown, wrong.item_id)
 
         if wrong is not None:
             pick_tool(self.root, "Doğru aleti seçin", f"'{wrong.item_name}' kaydı silinir.", replace)
 
     def _hand_pick(self) -> None:
-        pick_tool(self.root, "Elinizdeki alet hangisi?", "Seçtiğiniz alet kaydedilir.", self._hand_choose)
+        with self._lock:
+            views = self._recorder.in_view()  # now, not after the list has been searched
+        pick_tool(self.root, "Elinizdeki alet hangisi?", "Seçtiğiniz alet kaydedilir.",
+                  lambda class_id: self._correct_to(class_id, "elle kaydedildi", views))
 
     def _relearn_background(self) -> None:
         with self._lock:
             self._hand = self._new_session(self._hand.borrowed if self._hand is not None else [])
+            self._recorder = ShowingRecorder()
             self._hand_view = None
 
     def _try_photo(self) -> None:
@@ -1020,7 +1051,8 @@ class AtolyeTakipApp:
             with self._lock:
                 self._still_done = (photo, error)
 
-        threading.Thread(target=analyse, daemon=True).start()
+        self._still_thread = threading.Thread(target=analyse, daemon=True)
+        self._still_thread.start()
 
     def _photo_analysed(self, photo: PhotoCheck, error: Optional[str]) -> None:
         if photo is not self._still:  # closed in the meantime
@@ -1066,6 +1098,24 @@ class AtolyeTakipApp:
         event = self._hand_record(det["class_name"], kind, PHOTO_NOTE, conf=det["conf"], box=det["bbox"])
         if event is not None:
             photo.logged[row] = event
+
+    def _photo_correct(self, row: int) -> None:
+        """Another name for one box of the photo; its picture is kept for training."""
+        photo = self._still
+        if photo is None or row in photo.logged:
+            return
+        det = photo.found[row]
+
+        def rename(class_id: str) -> None:
+            if photo is not self._still or class_id == det["class_name"]:
+                return
+            view = close_up(photo.image, det["bbox"], 0.0, [(det["class_name"], det["conf"])])
+            self._keep_pictures(class_id, [view], "fotoğrafta yanlış alet", det["class_name"])
+            photo.found[row] = {**det, "class_name": class_id, "display_name": display_name(class_id), "conf": 1.0}
+            self.photo_panel.open(photo)
+            self._draw_photo()
+
+        pick_tool(self.root, "Doğru aleti seçin", f"Fotoğraftaki '{det['display_name']}' yerine geçer.", rename)
 
     def _photo_undo(self, row: int) -> None:
         if self._still is not None:
@@ -1628,6 +1678,8 @@ class AtolyeTakipApp:
         self.logger.close()
         self._save_settings()
         self.root.destroy()
+        if self._still_thread is not None:  # leaving Python while the model runs would crash it
+            self._still_thread.join(timeout=20)
 
     def run(self) -> None:
         self.root.mainloop()

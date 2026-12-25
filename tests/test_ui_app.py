@@ -56,7 +56,8 @@ class WindowTestCase(unittest.TestCase):
     def open_app(self, **settings: Any) -> Any:
         self.config_path = Path(self.tmp.name) / "config.yaml"
         config = load_config(self.config_path) if self.config_path.exists() else AppConfig(
-            source=0, detector_mode="hand", log_dir=str(Path(self.tmp.name) / "logs")
+            source=0, detector_mode="hand", log_dir=str(Path(self.tmp.name) / "logs"),
+            feedback_dir=str(Path(self.tmp.name) / "feedback"),
         )
         for key, value in settings.items():
             setattr(config, key, value)
@@ -197,6 +198,16 @@ class PhotoWindowTests(WindowTestCase):
         rows[0]["back"].invoke()
         self.assertEqual(self.app._recent_events[0].event_type, EventType.RETURNED)
 
+    def test_wrong_name_on_a_photo_can_be_corrected(self) -> None:
+        self.show()
+        self.button("Yanlış alet", self.app.photo_panel).invoke()
+        self.button("Baret", self.dialog()).invoke()
+        self.pump()
+        self.assertIn("Baret", self.texts(self.app.photo_panel))
+        self.assertEqual(self.app.feedback.count(), {"baret": 1})
+        self.app.photo_panel._rows[0]["take"].invoke()
+        self.assertEqual(self.app._recent_events[0].item_id, "baret")
+
     def test_closing_brings_the_live_view_back(self) -> None:
         self.show()
         self.button("Fotoğrafı kapat").invoke()
@@ -209,6 +220,53 @@ class PhotoWindowTests(WindowTestCase):
         self.show()
         self.assertEqual(self.boxes, [("showerror", "Fotoğraf incelenemedi", "model yok")])
         self.assertIsNone(self.app._still)
+
+
+class FeedbackWindowTests(WindowTestCase):
+    def hold_up(self, cls: str, conf: float, seconds: float) -> None:
+        """What the recognition thread does for every frame."""
+        app = self.app
+        for i in range(int(seconds * 8)):
+            self.t = getattr(self, "t", 0.0) + 0.125
+            box = (100 + 9 * (i % 7), 60 + 7 * (i % 5), 200, 200)
+            found = [{"class_name": cls, "conf": conf, "bbox": box}] if cls else []
+            if cls and conf < 0.5:
+                found.append({"class_name": "ege", "conf": conf - 0.02, "bbox": box})
+            with app._lock:
+                events = app._hand.update(found, self.t, datetime.now())
+                app._recorder.watch(np.full((360, 640, 3), 80, np.uint8), app._hand, found, [(box, 0.9)] if cls else [], events, self.t)
+                app._hand_view = app._hand.view
+                app._record_hand_events(events)
+
+    def pick(self, name: str) -> None:
+        self.button(name, self.dialog()).invoke()
+
+    def test_wrong_tool_is_replaced_and_its_picture_kept(self) -> None:
+        self.hold_up("", 0, 2)
+        self.hold_up("makas", 0.8, 3)
+        self.app._hand_correct()
+        self.pick("Baret")
+        self.assertEqual([e.item_id for e in self.app._recent_events], ["baret"])
+        self.assertEqual(self.app.feedback.count(), {"baret": 4})
+        self.app._hand_undo()  # that was wrong as well: nothing may be learned from it
+        self.assertEqual((self.app._recent_events, self.app.feedback.count()), ([], {}))
+
+    def test_answer_to_unsure_is_kept(self) -> None:
+        self.hold_up("", 0, 2)
+        self.hold_up("makas", 0.4, 4)
+        self.app._hand_choose("makas")
+        self.assertEqual(self.app.feedback.count(), {"makas": 4})
+
+    def test_nothing_is_kept_when_switched_off_or_without_a_picture(self) -> None:
+        self.app._hand_pick()
+        self.pick("Baret")
+        self.app.config.save_feedback = False
+        self.hold_up("", 0, 2)
+        self.hold_up("makas", 0.8, 3)
+        self.app._hand_correct()
+        self.pick(display_name("ege"))
+        self.assertEqual([e.item_id for e in self.app._recent_events], ["ege", "baret"])
+        self.assertEqual(self.app.feedback.count(), {})
 
 
 class PersonWindowTests(WindowTestCase):

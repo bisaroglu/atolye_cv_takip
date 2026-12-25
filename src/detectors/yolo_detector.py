@@ -108,6 +108,7 @@ class YOLODetector(BaseDetector):
         self.iou_match_thresh: float = float(iou_match_thresh)
         self.free_placement: bool = bool(free_placement)
         self.last_raw_detections: List[Dict[str, Any]] = []
+        self.last_boxes: List[Tuple[Tuple[int, int, int, int], float]] = []  # all found places, also vetoed ones
         self._model: Any = None
         self._class_names: Dict[int, str] = {}
         self._classifier: Optional[ToolClassifier] = None
@@ -154,12 +155,16 @@ class YOLODetector(BaseDetector):
         min_conf = self.conf_thresh if conf is None else conf
 
         found: List[Dict[str, Any]] = []
+        self.last_boxes = []
         first_stage = FINDER_CONF if self._classifier else min_conf
         preds = self._model.predict(frame_bgr, conf=first_stage, max_det=MAX_TOOLS if self._classifier else 100, verbose=False)
         boxes = getattr(preds[0], "boxes", None) if preds else None
         if boxes is not None and len(boxes) > 0:
             corners = boxes.xyxy.cpu().numpy()
             rects = [(float(x1), float(y1), float(x2 - x1), float(y2 - y1)) for x1, y1, x2, y2 in corners]
+            self.last_boxes = [
+                (tuple(int(round(v)) for v in rect), float(p)) for rect, p in zip(rects, boxes.conf.cpu().numpy())
+            ]
             if self._classifier is None:
                 named = zip(rects, [[(int(c), float(p))] for c, p in zip(boxes.cls.cpu().numpy(), boxes.conf.cpu().numpy())])
             else:

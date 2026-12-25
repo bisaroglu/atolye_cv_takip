@@ -418,6 +418,10 @@ class HandheldSession:
         self._question_note = note
         return None
 
+    def rests_in_background(self, box: Sequence[float]) -> bool:
+        """True for a place where something was lying already, whatever it is."""
+        return any(overlap(item.bbox, box)[0] >= 0.5 for item in self._background)
+
     # --- User corrections ------------------------------------------------------
 
     def choose(self, cls: str, t: float, now: datetime) -> Optional[ItemEvent]:

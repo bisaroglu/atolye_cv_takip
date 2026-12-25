@@ -32,10 +32,11 @@ class PhotoPanel(ctk.CTkFrame):
         parent: Any,
         on_record: Callable[[int, EventType], None],
         on_undo: Callable[[int], None],
+        on_correct: Callable[[int], None],
         on_close: Callable[[], None],
     ) -> None:
         super().__init__(parent, fg_color="transparent")
-        self._on_record, self._on_undo = on_record, on_undo
+        self._on_record, self._on_undo, self._on_correct = on_record, on_undo, on_correct
         self._shown: tuple = ()
         self._rows: List[Dict[str, Any]] = []
         self.grid_columnconfigure(0, weight=1)
@@ -74,7 +75,8 @@ class PhotoPanel(ctk.CTkFrame):
         take = theme.button(row, "Alındı kaydet", lambda: self._on_record(index, EventType.TAKEN), width=118)
         back = theme.button(row, "İade kaydet", lambda: self._on_record(index, EventType.RETURNED), width=118)
         undo = theme.button(row, "Kaydı sil", lambda: self._on_undo(index), width=118)
-        return {"row": row, "state": state, "take": take, "back": back, "undo": undo}
+        wrong = theme.button(row, "Yanlış alet", lambda: self._on_correct(index), "ghost", width=92)
+        return {"row": row, "state": state, "take": take, "back": back, "undo": undo, "wrong": wrong}
 
     def refresh(self, check: PhotoCheck, statuses: Dict[str, TrackedItemStatus]) -> None:
         """Stock state and buttons of every row; widgets are only touched when something changed."""
@@ -103,7 +105,9 @@ class PhotoPanel(ctk.CTkFrame):
                     widgets[name].configure(state="normal" if allowed else "disabled", fg_color=LINE, text_color=TEXT)
                     widgets[name].grid(row=0, column=3 + column, rowspan=2, padx=(0, 10))
             if can_take is None:
+                widgets["wrong"].grid_remove()
                 widgets["undo"].grid(row=0, column=3, rowspan=2, padx=(0, 10))
             else:
+                widgets["wrong"].grid(row=0, column=5, rowspan=2, padx=(0, 10))
                 widgets["undo"].grid_remove()
         self._shown = tuple(state)
