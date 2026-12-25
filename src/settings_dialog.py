@@ -9,6 +9,7 @@ import customtkinter as ctk
 from src import theme
 from src.config import AppConfig
 from src.palette import BAD, HOVER, LINE, MUTED, OK, TEXT
+from src.sound import available
 
 
 def _row(parent: Any, title: str, hint: str) -> ctk.CTkFrame:
@@ -32,7 +33,7 @@ def _switch(row: ctk.CTkFrame, on: bool) -> ctk.CTkSwitch:
 
 def open_settings(parent: Any, config: AppConfig, pictures: int, on_save: Callable[[], None]) -> None:
     """Edits `config` in place when the user saves. `pictures` is the number of stored corrections."""
-    dlg = theme.dialog(parent, "Ayarlar", 520, 340)
+    dlg = theme.dialog(parent, "Ayarlar", 520, 420)
     theme.label(dlg, "Ayarlar", 18, bold=True).pack(anchor="w", padx=24, pady=(20, 12))
 
     late = _row(dlg, "Gecikme uyarısı (dakika)", "Daha uzun dışarıda kalan alet kırmızı olur. 0 yazarsanız uyarı kapanır.")
@@ -40,6 +41,11 @@ def open_settings(parent: Any, config: AppConfig, pictures: int, on_save: Callab
     minutes.insert(0, f"{config.overdue_minutes:g}")
     minutes.grid(row=0, column=1, padx=16, pady=(12, 0))
 
+    tones = _switch(
+        _row(dlg, "Sesli bildirim", "Alındı, Geri kondu ve Emin değilim için üç farklı kısa ses çalar."
+             if available() else "Bu bilgisayarda ses desteklenmiyor, yalnızca Windows'ta çalar."),
+        config.sound,
+    )
     learn = _switch(
         _row(dlg, "Düzeltmelerin resmini sakla",
              f"Aleti siz seçince elinizin ve aletin resmi bu bilgisayarda saklanır, model bunlarla geliştirilir. Şu an {pictures} resim var."),
@@ -56,7 +62,7 @@ def open_settings(parent: Any, config: AppConfig, pictures: int, on_save: Callab
         except ValueError:
             problem.configure(text="Gecikme için 0 veya daha büyük bir sayı yazın.")
             return
-        config.overdue_minutes, config.save_feedback = value, bool(learn.get())
+        config.overdue_minutes, config.save_feedback, config.sound = value, bool(learn.get()), bool(tones.get())
         dlg.destroy()
         on_save()
 

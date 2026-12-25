@@ -269,6 +269,31 @@ class FeedbackWindowTests(WindowTestCase):
         self.assertEqual(self.app.feedback.count(), {})
 
 
+class SoundAndBoardWindowTests(WindowTestCase):
+    def test_f11_opens_the_board_and_it_follows_the_list(self) -> None:
+        self.app._open_kiosk()
+        self.pump()
+        board = self.app._kiosk
+        words = lambda: [board.canvas.itemcget(i, "text") for i in board.canvas.find_all() if board.canvas.type(i) == "text"]  # noqa: E731
+        self.assertIn("Tüm aletler yerinde", words())
+        self.app._set_borrower("Şule Öğüt")
+        self.app._hand_record(DRIVER, EventType.TAKEN)
+        board.draw()
+        for wanted in ("1 alet dışarıda", "İzeltaş Tornavida", "Şule Öğüt"):
+            self.assertIn(wanted, words())
+        self.app._open_kiosk()  # a second F11 on the main window does not open another one
+        self.assertIs(self.app._kiosk, board)
+        board.close()
+        self.assertIsNone(self.app._kiosk)
+
+    def test_tones_follow_the_events(self) -> None:
+        played: List[str] = []
+        self.app.sound.play = played.append
+        self.app._hand_record("makas", EventType.TAKEN)
+        self.app._hand_record("makas", EventType.RETURNED)
+        self.assertEqual(played, ["ALINDI", "GERI_KONDU"])
+
+
 class PersonWindowTests(WindowTestCase):
     def type_name(self, name: str) -> None:
         self.app.person_bar.box.set(name)

@@ -39,6 +39,7 @@ from src.handheld import (
     StockError,
     TransactionMode,
 )
+from src.kiosk import Kiosk
 from src.logger import EventLogger
 from src.models import (
     BorrowRecord,
@@ -83,11 +84,13 @@ from src.paths import (
 )
 from src.photo_panel import PhotoCheck, PhotoPanel
 from src.settings_dialog import open_settings
+from src.sound import UNSURE, SoundPlayer
 from src.stock_panel import DirectionBar, PersonBar, open_stock_dialog, shorten, unit_text
 from src.tool_catalog import CLASS_NAMES, display_name
 from src.tracker import InventoryTracker
 from src.visualizer import FrameVisualizer
 
+ASKING = (HandPhase.UNSURE, HandPhase.DIRECTION)  # the app waits for a click
 HAND_CARD_HEIGHT = 148
 STALL_SEC = 3.0  # live source is reported as disconnected after this long without a frame
 NO_SIGNAL_SEC = 6.0  # no first frame for this long: tell the user what to check
@@ -213,6 +216,8 @@ class AtolyeTakipApp:
         self.tracker: Optional[InventoryTracker] = None
         self.visualizer = FrameVisualizer(show_scores=False, show_hud=False)
         self.logger = EventLogger(log_dir=self.config.log_dir)
+        self.sound = SoundPlayer(self.config.sound)
+        self._kiosk: Optional[Kiosk] = None
 
         # "Elimdeki alet" mode
         self._hand: Optional[HandheldSession] = None
@@ -249,6 +254,7 @@ class AtolyeTakipApp:
         self._render_idle_preview()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.bind("<F11>", lambda _e: self._open_kiosk())
         self._ui_tick()
 
         if auto_start:
@@ -736,6 +742,8 @@ class AtolyeTakipApp:
                     self._latest_detections = dict(detections)
                     self._measured_at = now_dt
                 self._latest_fps = fps_ema
+                if events:
+                    self.sound.play(events[-1].event_type.value)
                 self._latest_align = ("ArUco" if "aruco" in method.lower() else "ORB") if was_aligned else "yok"
                 if error:
                     self._error = error
@@ -846,7 +854,10 @@ class AtolyeTakipApp:
                 with self._lock:
                     if self._hand is None:
                         return
+                    asked = self._hand.view.phase in ASKING
                     events = self._hand.update(found, t, now)
+                    if self._hand.view.phase in ASKING and not asked:
+                        self.sound.play(UNSURE)
                     self._recorder.watch(frame, self._hand, found, detector.last_boxes, events, t)
                     self._hand_view = self._hand.view
                     self._hand_clock = (t, time.perf_counter())
@@ -863,6 +874,7 @@ class AtolyeTakipApp:
         if not events:
             return
         self._hand_last = events[-1]
+        self.sound.play(events[-1].event_type.value)
         self._recent_events = (list(reversed(events)) + self._recent_events)[:100]
         self._latest_statuses = self._hand_statuses()
         self.logger.log_events(events)
@@ -951,7 +963,11 @@ class AtolyeTakipApp:
         self._save_settings()
 
     def _open_settings(self) -> None:
-        open_settings(self.root, self.config, sum(self.feedback.count().values()), self._save_settings)
+        def save() -> None:
+            self.sound.enabled = self.config.sound
+            self._save_settings()
+
+        open_settings(self.root, self.config, sum(self.feedback.count().values()), save)
 
     def _set_stock(self, class_id: str, count: int) -> None:
         shipped = load_stock()
@@ -1580,7 +1596,8 @@ class AtolyeTakipApp:
         amount, late = max(len(who), len(missing)), sum(u["overdue"] for u in who)
         saved_as = ""
         try:
-            saved_as = f"Kaydedildi: {self.logger.log_check_snapshot(missing, now=now).name}"
+            self.logger.log_check_snapshot(missing, now=now)
+            saved_as = f"Kaydedildi, {now:%H:%M}"
         except Exception as exc:
             messagebox.showwarning("Kontrol kaydedilemedi", str(exc), parent=self.root)
 
@@ -1602,10 +1619,33 @@ class AtolyeTakipApp:
         theme.label(foot, saved_as, 12, color=MUTED).pack(side="left")
         theme.button(foot, "Kapat", dlg.destroy, width=100).pack(side="right")
 
+        def full_screen() -> None:
+            dlg.destroy()
+            self._open_kiosk()
+
+        theme.button(foot, "Tam ekran pano (F11)", full_screen, "primary", icon="target", width=180).pack(
+            side="right", padx=(0, 10)
+        )
+
         if missing:
             body = theme.panel(dlg)
             body.pack(fill="both", expand=True, padx=20, pady=(0, 14))
             self._who_table(body, who).pack(fill="both", expand=True, padx=10, pady=10)
+
+    def _open_kiosk(self) -> None:
+        """Large board of what is missing, for a monitor at the door. F11 or Esc closes it."""
+        if self._kiosk is not None:
+            return
+
+        def state() -> tuple:
+            with self._lock:
+                return dict(self._latest_statuses), self._measured_at is not None
+
+        def closed() -> None:
+            self._kiosk = None
+
+        word = "dışarıda" if self._hand_mode else "eksik"
+        self._kiosk = Kiosk(self.root, state, lambda: self.config.overdue_minutes, closed, word)
 
     def _open_summary_modal(self) -> None:
         with self._lock:
@@ -1682,6 +1722,9 @@ class AtolyeTakipApp:
         if self._after_id is not None:
             self.root.after_cancel(self._after_id)
         self.stop_monitoring()
+        if self._kiosk is not None:
+            self._kiosk.close()
+        self.sound.close()
         self.logger.close()
         self._save_settings()
         self.root.destroy()
