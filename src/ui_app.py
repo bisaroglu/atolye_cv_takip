@@ -11,7 +11,7 @@ import tkinter as tk
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 import customtkinter as ctk
 import cv2
@@ -29,6 +29,7 @@ from src.handheld import (
     HAND_NOTE,
     HAND_SCAN_CONF,
     MANUAL_NOTE,
+    PHOTO_NOTE,
     HandheldSession,
     HandPhase,
     HandView,
@@ -77,6 +78,7 @@ from src.paths import (
     to_project_relative,
     write_image,
 )
+from src.photo_panel import PhotoCheck, PhotoPanel
 from src.stock_panel import DirectionBar, open_stock_dialog, unit_text
 from src.tool_catalog import CLASS_NAMES, display_name
 from src.tracker import InventoryTracker
@@ -86,6 +88,8 @@ HAND_CARD_HEIGHT = 148
 STALL_SEC = 3.0  # live source is reported as disconnected after this long without a frame
 NO_SIGNAL_SEC = 6.0  # no first frame for this long: tell the user what to check
 EVENTS_MIN_HEIGHT = 170
+PHOTO_PANEL_HEIGHT = 290  # room kept for the list of tools below a photo
+PHOTO_CONF = 0.4
 PHOTO_TYPES = "*.jpg *.jpeg *.png *.bmp *.webp"
 
 
@@ -214,6 +218,11 @@ class AtolyeTakipApp:
         self._hand_loading = False
         self._waiting_since = 0.0  # when the current source was opened
         self._hand_clock = (0.0, time.perf_counter())  # (session time, wall time) of the last update
+
+        self._still: Optional[PhotoCheck] = None  # photo on the canvas instead of the camera
+        self._still_done: Optional[tuple] = None  # (photo, error) handed over by the analysis thread
+        self._still_size = (0, 0)
+        self._model_lock = threading.Lock()
 
         self._photo: Optional[ImageTk.PhotoImage] = None
         self._drawn: tuple = ()
@@ -354,7 +363,7 @@ class AtolyeTakipApp:
         video.grid_rowconfigure(0, weight=1)
         self.video_canvas = tk.Canvas(video, bg=PANEL, highlightthickness=0, width=1, height=1)
         self.video_canvas.grid(row=0, column=0, sticky="nsew", padx=8, pady=(8, 0))
-        self.video_canvas.bind("<Configure>", lambda _e: self._redraw_canvas())
+        self.video_canvas.bind("<Configure>", self._on_canvas_resized)
         self.info_lbl = theme.label(video, "", 12, color=MUTED)
         self.info_lbl.grid(row=1, column=0, sticky="ew", padx=14, pady=6)
         center.bind("<Configure>", self._fit_video_height)
@@ -363,7 +372,10 @@ class AtolyeTakipApp:
             center, self._hand_choose, self._hand_undo, self._hand_correct, self._hand_pick, self._hand_answer
         )
 
+        self.photo_panel = PhotoPanel(center, self._photo_record, self._photo_undo, self._close_photo)
+
         events = theme.panel(center)
+        self._events_panel = events
         events.grid(row=2, column=0, sticky="nsew", pady=(16, 0))
         events.grid_columnconfigure(0, weight=1)
         events.grid_rowconfigure(1, weight=1)
@@ -430,11 +442,14 @@ class AtolyeTakipApp:
         scale = theme.window_scale(self.root)
         wanted = int((w - 16 * scale) * aspect + 42 * scale)
         below = EVENTS_MIN_HEIGHT + (HAND_CARD_HEIGHT if self._hand_mode else 0)
+        if self._still is not None:
+            below = PHOTO_PANEL_HEIGHT
         tk.Frame.grid_rowconfigure(self._center, 0, minsize=max(120, min(wanted, h - int(below * scale))))
 
     # --- Pipeline ------------------------------------------------------------
 
     def _load_pipeline_assets(self) -> None:
+        self._close_photo()
         self._show_mode_widgets()
         if self._hand_mode:
             self._load_hand_assets()
@@ -580,6 +595,7 @@ class AtolyeTakipApp:
             messagebox.showerror("Kaynak bulunamadı", f"Video dosyası bulunamadı:\n{source}", parent=self.root)
             return
 
+        self._close_photo()
         self._reset_tracker()
         self._stop_event = threading.Event()
         with self._lock:
@@ -714,17 +730,18 @@ class AtolyeTakipApp:
     # --- "Elimdeki alet" -------------------------------------------------------
 
     def _load_hand_detector(self) -> YOLODetector:
-        if not isinstance(self.detector, YOLODetector):
-            self._hand_loading = True
-            try:
-                detector = YOLODetector(weights_path=self.config.yolo_weights, free_placement=True)
-                detector.scan(np.zeros((360, 640, 3), np.uint8))  # the first run is slow, get it over with
-                self.detector = detector
-            except ImportError as exc:
-                raise RuntimeError("ultralytics kurulu değil. Çalıştırın: pip install -r requirements.txt") from exc
-            finally:
-                self._hand_loading = False
-        return self.detector
+        with self._model_lock:
+            if not isinstance(self.detector, YOLODetector):
+                self._hand_loading = True
+                try:
+                    detector = YOLODetector(weights_path=self.config.yolo_weights, free_placement=True)
+                    detector.scan(np.zeros((360, 640, 3), np.uint8))  # the first run is slow, get it over with
+                    self.detector = detector
+                except ImportError as exc:
+                    raise RuntimeError("ultralytics kurulu değil. Çalıştırın: pip install -r requirements.txt") from exc
+                finally:
+                    self._hand_loading = False
+            return self.detector
 
     def _read_hand_frames(self, stream: CameraStream, stop: threading.Event) -> None:
         """Show every camera frame; recognition runs beside it on the newest one."""
@@ -836,21 +853,20 @@ class AtolyeTakipApp:
         except Exception as exc:
             messagebox.showerror("Kaydedilemedi", str(exc), parent=self.root)
 
-    def _hand_record(self, class_id: str, kind: EventType, record_id: Optional[str] = None) -> bool:
-        """Log one unit from a button. False if the stock did not allow it."""
+    def _hand_record(self, class_id: str, kind: EventType, note: str = MANUAL_NOTE, **details: Any) -> Optional[ItemEvent]:
+        """Log one unit from a button. None if the stock did not allow it."""
         try:
             with self._lock:
                 if self._hand is None:
-                    return False
-                now = datetime.now().replace(microsecond=0)
-                self._record_hand_events([self._hand.record(class_id, kind, now, MANUAL_NOTE, record_id=record_id)])
+                    return None
+                event = self._hand.record(class_id, kind, datetime.now().replace(microsecond=0), note, **details)
+                self._record_hand_events([event])
+            return event
         except StockError as exc:
             messagebox.showinfo("Kaydedilmedi", str(exc), parent=self.root)
-            return False
         except Exception as exc:
             messagebox.showerror("Kaydedilemedi", str(exc), parent=self.root)
-            return False
-        return True
+        return None
 
     def _set_direction(self, mode: TransactionMode) -> None:
         self._direction = mode
@@ -876,17 +892,20 @@ class AtolyeTakipApp:
             self.root,
             lambda: self._latest_statuses[class_id],
             lambda count: self._set_stock(class_id, count),
-            lambda: self._hand_record(class_id, EventType.TAKEN),
-            lambda unit: self._hand_record(class_id, EventType.RETURNED, unit.record_id),
+            lambda: self._hand_record(class_id, EventType.TAKEN) is not None,
+            lambda unit: self._hand_record(class_id, EventType.RETURNED, record_id=unit.record_id) is not None,
         )
 
     def _hand_undo(self) -> bool:
+        return self._undo_event(self._hand_last)
+
+    def _undo_event(self, event: Optional[ItemEvent]) -> bool:
         with self._lock:
-            event = self._hand_last
             if event is None or self._hand is None:
                 return False
             self._hand.undo(event)
-            self._hand_last = None
+            if self._hand_last is event:
+                self._hand_last = None
             self._recent_events = [e for e in self._recent_events if e is not event]
             self._latest_statuses = self._hand_statuses()
         try:
@@ -920,7 +939,7 @@ class AtolyeTakipApp:
             self._hand_view = None
 
     def _try_photo(self) -> None:
-        """Recognise tools on a photo without logging anything."""
+        """Recognise tools on a photo; the user decides below it what is logged."""
         path = filedialog.askopenfilename(
             parent=self.root,
             title="Fotoğraf seç",
@@ -936,21 +955,84 @@ class AtolyeTakipApp:
         if image is None:
             messagebox.showerror("Fotoğraf açılamadı", path, parent=self.root)
             return
-        self._set_note("Fotoğraf inceleniyor…", WARN)
-        self.root.update_idletasks()
-        try:
-            found = self._load_hand_detector().scan(image, conf=0.4)
-        except Exception as exc:
-            messagebox.showerror("Model açılamadı", str(exc), parent=self.root)
+        photo = PhotoCheck(Path(path).name, image, [])
+        self._still, self._hand_view = photo, None
+        self._set_note(f"{photo.name} inceleniyor…", WARN)
+        self._draw_photo()
+
+        def analyse() -> None:
+            error = None
+            try:
+                photo.found = self._load_hand_detector().scan(image, conf=PHOTO_CONF)
+            except Exception as exc:
+                error = str(exc)
+            with self._lock:
+                self._still_done = (photo, error)
+
+        threading.Thread(target=analyse, daemon=True).start()
+
+    def _photo_analysed(self, photo: PhotoCheck, error: Optional[str]) -> None:
+        if photo is not self._still:  # closed in the meantime
             return
-        names = list(dict.fromkeys(d["display_name"] for d in found))
-        text = ", ".join(names[:6]) + ("…" if len(names) > 6 else "") if names else "Tanıdık alet bulunamadı"
-        rendered = self.visualizer.render(image, statuses={}, raw_detections=found)
+        if error is not None:
+            self._close_photo()
+            messagebox.showerror("Fotoğraf incelenemedi", error, parent=self.root)
+            return
+        self.hand_card.grid_remove()
+        self._events_panel.grid_remove()
+        self.photo_panel.open(photo)
+        self.photo_panel.grid(row=1, column=0, rowspan=2, sticky="nsew", pady=(16, 0))
+        self._set_note(photo.name)
+        self._draw_photo()
+
+    def _draw_photo(self) -> None:
+        """Render the photo with labels that are readable at the size it is shown."""
+        if self._still is None:
+            return
+        self._fit_video_height()
+        self.root.update_idletasks()
+        image = self._still.image
+        self._still_size = (self.video_canvas.winfo_width(), self.video_canvas.winfo_height())
+        self.visualizer.fit_text((image.shape[1], image.shape[0]), self._still_size, theme.window_scale(self.root))
+        rendered = self.visualizer.render(image, statuses={}, raw_detections=self._still.found)
         with self._lock:
             self._latest_frame_bgr = rendered
             self._frame_seq += 1
+        self._redraw_canvas()
+
+    def _on_canvas_resized(self, _event: tk.Event) -> None:
+        self._redraw_canvas()
+        size = (self.video_canvas.winfo_width(), self.video_canvas.winfo_height())
+        if self._still is not None and size != self._still_size:
+            self._still_size = size
+            self.root.after(150, lambda: self._still_size == size and self._draw_photo())
+
+    def _photo_record(self, row: int, kind: EventType) -> None:
+        photo = self._still
+        if photo is None or row in photo.logged:
+            return
+        det = photo.found[row]
+        event = self._hand_record(det["class_name"], kind, PHOTO_NOTE, conf=det["conf"], box=det["bbox"])
+        if event is not None:
+            photo.logged[row] = event
+
+    def _photo_undo(self, row: int) -> None:
+        if self._still is not None:
+            self._undo_event(self._still.logged.pop(row, None))
+
+    def _close_photo(self) -> None:
+        if self._still is None:
+            return
+        self._still = None
+        self.photo_panel.grid_remove()
+        self._events_panel.grid()
+        if self._hand_mode:
+            self.hand_card.grid()
+        self._set_note("Hazır")
+        with self._lock:
+            self._latest_frame_bgr = None
+            self._frame_seq += 1
         self._fit_video_height()
-        self._set_note(f"{Path(path).name}: {text}", TEXT)
 
     # --- Periodic UI refresh ---------------------------------------------------
 
@@ -969,7 +1051,10 @@ class AtolyeTakipApp:
             last_wall = self._last_frame_wall
             measured = self._measured_at is not None
             hand_view, hand_last = self._hand_view, self._hand_last
+            still_done, self._still_done = self._still_done, None
 
+        if still_done is not None:
+            self._photo_analysed(*still_done)
         if finished:
             self.stop_monitoring("Video bitti")
 
@@ -1006,6 +1091,8 @@ class AtolyeTakipApp:
                 st = statuses[hand_last.item_id]
                 units = f"{len(st.units_out)} / {st.stock_count} dışarıda" if st.stock_count > 1 else ""
             self.hand_card.show(hand_view, hand_last, self._running, self._running and self._hand_loading, units)
+        if self._still is not None and self.photo_panel.winfo_manager():
+            self.photo_panel.refresh(self._still, statuses)
         self._redraw_canvas()
         self._refresh_inventory(statuses, detections, measured)
         self._refresh_events(events)
@@ -1170,9 +1257,8 @@ class AtolyeTakipApp:
         fh, fw = frame.shape[:2]
         scale = min(cw / fw, ch / fh)
         nw, nh = max(1, round(fw * scale)), max(1, round(fh * scale))
-        # Keep zone labels readable at the size actually shown on screen
-        base = max(0.75, min(1.4, fw / 1280.0))
-        self.visualizer.text_scale = theme.window_scale(self.root) / (scale * base)
+        if self._still is None:  # labels of the next camera frame are drawn for this size
+            self.visualizer.fit_text((fw, fh), (cw, ch), theme.window_scale(self.root))
 
         resized = cv2.resize(
             cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),

@@ -8,11 +8,15 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from typing import Any, Callable, List, Optional
+from typing import Any, List, Optional
 from unittest import mock
+
+import numpy as np
 
 from src.config import AppConfig, load_config
 from src.models import EventType
+from src.paths import write_image
+from src.tool_catalog import display_name
 
 DRIVER = "izeltas_tornavida"
 
@@ -142,6 +146,68 @@ class StockWindowTests(WindowTestCase):
         self.app = self.open_app()
         self.pump()
         self.assertTrue(self.app._rows[DRIVER].state.cget("text").startswith("1 / 5 dışarıda"))
+
+
+class PhotoWindowTests(WindowTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.found = [
+            {"class_name": c, "display_name": display_name(c), "conf": p, "bbox": (300 + 900 * i, 500, 800, 900)}
+            for i, (c, p) in enumerate((("makas", 0.93), (DRIVER, 0.71)))
+        ]
+        self.app._load_hand_detector = lambda: mock.Mock(scan=lambda *_a, **_k: self.found)
+        self.path = str(Path(self.tmp.name) / "tezgâh ışığı.png")
+        write_image(Path(self.path), np.full((3024, 4032, 3), 120, np.uint8))
+
+    def show(self) -> None:
+        self.app._show_photo(self.path)
+        end = time.monotonic() + 15
+        while self.app._still_done is None and not self.app.photo_panel.winfo_ismapped() and time.monotonic() < end:
+            self.pump(0.05)
+        self.pump()
+
+    def test_tools_are_listed_and_nothing_is_logged_by_itself(self) -> None:
+        self.show()
+        texts = self.texts(self.app.photo_panel)
+        for wanted in ("Fotoğrafta 2 alet", "Makas", "%93", "İzeltaş Tornavida", "%71", "Yerinde, 4 adet"):
+            self.assertIn(wanted, texts)
+        self.assertEqual(self.app._recent_events, [])
+        self.assertGreater(self.app.visualizer.text_scale, 2.5)  # was capped there, which made labels of 4K photos tiny
+
+    def test_buttons_log_and_undo_one_row(self) -> None:
+        self.show()
+        self.button("Alındı kaydet", self.app.photo_panel).invoke()
+        self.pump()
+        event = self.app._recent_events[0]
+        self.assertEqual((event.item_id, event.event_type, event.confidence), ("makas", EventType.TAKEN, 0.93))
+        self.assertTrue(event.notes.startswith("elde gösterildi"))  # counts as out after a restart
+        self.assertTrue(any(t.startswith("Alındı olarak kaydedildi") for t in self.texts(self.app.photo_panel)))
+        self.button("Kaydı sil", self.app.photo_panel).invoke()
+        self.pump()
+        self.assertEqual(self.app._recent_events, [])
+        self.assertEqual(self.app.logger.get_recent_events(5), [])
+
+    def test_return_is_offered_only_for_tools_that_are_out(self) -> None:
+        self.app._hand_record("makas", EventType.TAKEN)
+        self.show()
+        rows = self.app.photo_panel._rows
+        self.assertEqual([[r[b].cget("state") for b in ("take", "back")] for r in rows],
+                         [["disabled", "normal"], ["normal", "disabled"]])
+        rows[0]["back"].invoke()
+        self.assertEqual(self.app._recent_events[0].event_type, EventType.RETURNED)
+
+    def test_closing_brings_the_live_view_back(self) -> None:
+        self.show()
+        self.button("Fotoğrafı kapat").invoke()
+        self.pump()
+        self.assertIsNone(self.app._latest_frame_bgr)
+        self.assertTrue(self.app.hand_card.winfo_ismapped() and self.app._events_panel.winfo_ismapped())
+
+    def test_photo_that_cannot_be_analysed(self) -> None:
+        self.app._load_hand_detector = mock.Mock(side_effect=RuntimeError("model yok"))
+        self.show()
+        self.assertEqual(self.boxes, [("showerror", "Fotoğraf incelenemedi", "model yok")])
+        self.assertIsNone(self.app._still)
 
 
 if __name__ == "__main__":
