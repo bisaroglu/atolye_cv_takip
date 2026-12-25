@@ -9,33 +9,9 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from src.visualizer import load_turkish_font
 
 CORNER_IDS: Tuple[int, int, int, int] = (0, 1, 2, 3)
-
-
-def _load_turkish_font(size: int, bold: bool = False) -> Union[ImageFont.FreeTypeFont, ImageFont.ImageFont]:
-    """Load a crisp Windows TrueType font supporting Turkish glyphs, with safe fallback."""
-    candidates = (
-        [
-            r"C:\Windows\Fonts\segoeuib.ttf",
-            r"C:\Windows\Fonts\arialbd.ttf",
-            r"C:\Windows\Fonts\segoeui.ttf",
-            r"C:\Windows\Fonts\arial.ttf",
-        ]
-        if bold
-        else [
-            r"C:\Windows\Fonts\segoeui.ttf",
-            r"C:\Windows\Fonts\arial.ttf",
-            r"C:\Windows\Fonts\calibri.ttf",
-        ]
-    )
-    for font_path in candidates:
-        if Path(font_path).is_file():
-            try:
-                return ImageFont.truetype(font_path, size=size)
-            except OSError:
-                continue
-    return ImageFont.load_default()
 
 
 def _quad_area_and_convex(pts: np.ndarray) -> Tuple[float, bool]:
@@ -353,10 +329,10 @@ def generate_aruco_sheet(output_path: Union[str, Path], marker_px: int = 260) ->
     sub_text = "Kesikli çizgilerden keserek alet panosunun 4 köşesine beyaz çerçeve boşluğunu koruyarak yapıştırınız."
     footer_text = "Not: İşaretleyicileri döndürmeden düz (yukarı yönü koruyarak) yerleştiriniz. ID sırası: 0=TL, 1=TR, 2=BR, 3=BL."
 
-    title_font = _load_turkish_font(size=26, bold=True)
-    sub_font = _load_turkish_font(size=16, bold=False)
-    label_font = _load_turkish_font(size=19, bold=True)
-    hint_font = _load_turkish_font(size=14, bold=False)
+    title_font = load_turkish_font(size=26, bold=True)
+    sub_font = load_turkish_font(size=16, bold=False)
+    label_font = load_turkish_font(size=19, bold=True)
+    hint_font = load_turkish_font(size=14, bold=False)
 
     # Measure text widths on a scratch draw context so canvas always fits every text line + card cleanly
     probe_draw = ImageDraw.Draw(Image.new("RGB", (16, 16)))

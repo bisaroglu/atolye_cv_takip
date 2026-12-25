@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 import tempfile
@@ -331,6 +332,8 @@ class TestHybridAndYOLODetector(unittest.TestCase):
         ref_path = PROJECT_ROOT / "data" / "demo" / "mta_reference.png"
         if not weights.is_file() or not ref_path.is_file():
             self.skipTest("models/mta_best.pt or demo reference image not available yet")
+        if importlib.util.find_spec("ultralytics") is None:
+            self.skipTest("opsiyonel 'ultralytics' paketi kurulu değil")
 
         from src.config import load_zones
 

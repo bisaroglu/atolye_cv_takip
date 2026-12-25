@@ -1,26 +1,55 @@
-# TÜBİTAK MTA Atölye Alet Takip - Ultralytics YOLO Veri Seti Konfigürasyonu
-# Kaynak: scripts/prepare_mta_dataset.py çıktısı (data/mta_dataset_raw/)
-# Not: Etiketleme (Roboflow / CVAT / LabelImg) sonrasında labels/train ve labels/val
-# dizinleri YOLO formatında (.txt: class_id xc yc w h) doldurulmalıdır.
+# Gerçek atölye fotoğrafları (91 fotoğraf, 46 çeşit malzeme, 315 kutu).
+# Tanımanın gerçek fotoğraflardaki başarısını ölçmek için kullanılır:
+#   python scripts/evaluate_recognition.py
+# "path" yazılmadığında Ultralytics yolları bu dosyanın klasörüne (configs/) göre çözer.
+# Sınıf listesinin kaynağı src/tool_catalog.py dosyasıdır; sıra modelle aynı kalmalıdır.
+train: ../data/mta_dataset_raw/images/train
+val: ../data/mta_dataset_raw/images/val
 
-path: ../data/mta_dataset_raw
-train: images/train
-val: images/val
-
-nc: 10
 names:
-  0: izeltas_tornavida       # İzeltaş İzoleli Düz Tornavida (89023.jpg)
-  1: aixun_havya_istasyonu   # AiXun Havya İstasyonu (89026.jpg)
-  2: pcb_tutucu_mengene      # PCB Tutucu Mengene (89033.jpg)
-  3: buyutecli_tutucu        # Büyüteçli Tutucu / Üçüncü El (89035.jpg)
-  4: multimetre              # Dijital True RMS Multimetre (89038.jpg)
-  5: quick_861de_sicak_hava  # Quick 861DE Sıcak Hava İstasyonu (89038.jpg)
-  6: dewalt_matkap           # DeWalt 18V XR Akülü Matkap (89043.jpg)
-  7: kargaburun              # Kargaburun Pense (89045.jpg)
-  8: sikma_pensesi           # Sarı Kablo Sıkma Pensesi (89046.jpg)
-  9: izeltas_sac_makasi      # İzeltaş Sac Makası (89055.jpg)
-
-# Ek notlar:
-# - UNI-T DC Güç Kaynağı (89049.jpg) masaüstü sabit ekipman olduğundan
-#   istenirse 11. sınıf (unit_guc_kaynagi) olarak eklenebilir.
-# - Colab eğitimi için bkz.: notebooks/MTA_YOLOv8_Training_Colab.ipynb
+  0: izeltas_tornavida  # İzeltaş Tornavida
+  1: aixun_havya_istasyonu  # AiXun Havya İstasyonu
+  2: pcb_tutucu_mengene  # PCB Tutucu Mengene
+  3: buyutecli_tutucu  # Büyüteçli Tutucu
+  4: multimetre  # Multimetre
+  5: quick_861de_sicak_hava  # Quick 861DE Sıcak Hava
+  6: dewalt_matkap  # DeWalt Akülü Matkap
+  7: kargaburun  # Kargaburun
+  8: sikma_pensesi  # Sıkma Pensesi
+  9: izeltas_sac_makasi  # İzeltaş Sac Makası
+  10: yan_keski  # Yan Keski
+  11: duz_burun_pense  # Düz Burun Pense
+  12: kablo_siyirma_pensesi  # Knipex Kablo Pensesi
+  13: otomatik_kablo_siyirici  # Knipex Otomatik Sıyırıcı
+  14: segman_pensesi  # Segman Pensesi
+  15: makas  # Makas
+  16: maket_bicagi  # Maket Bıçağı
+  17: cekic  # Çekiç
+  18: ege  # Bosch Eğe
+  19: cetvel  # Cetvel
+  20: kalem_havya  # Kalem Havya
+  21: dc_guc_kaynagi  # UNI-T DC Güç Kaynağı
+  22: elektronik_yuk  # UNI-T Elektronik Yük
+  23: osiloskop  # Hantek Osiloskop
+  24: quick_sicak_hava_kolu  # Quick Sıcak Hava Kolu
+  25: sutunlu_matkap  # Bosch Sütunlu Matkap
+  26: bosch_sicak_hava_tabancasi  # Bosch Sıcak Hava Tabancası
+  27: bosch_el_supurgesi  # Bosch El Süpürgesi
+  28: dewalt_zimpara  # DeWalt Zımpara
+  29: dewalt_sarj_cihazi  # DeWalt Şarj Cihazı
+  30: dremel_seti  # Dremel Seti
+  31: bosch_takim_kutusu  # Bosch Takım Kutusu
+  32: yuz_siperi  # Yüz Siperi
+  33: koruyucu_gozluk  # Koruyucu Gözlük
+  34: baret  # Baret
+  35: kulaklik  # Koruyucu Kulaklık
+  36: lehim_teli  # Lehim Teli
+  37: lehim_pompasi  # Lehim Pompası
+  38: duman_emici  # Lehim Dumanı Emici
+  39: akfix_yapistirici  # Akfix Yapıştırıcı
+  40: bant  # Bant
+  41: kablo_makarasi  # Mavi Kablo
+  42: kesim_mati  # Kesim Matı
+  43: silikon_mat  # Silikon Tamir Matı
+  44: parca_kutusu  # Parça Kutusu
+  45: hassas_tornavida_seti  # Hassas Tornavida Seti

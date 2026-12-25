@@ -1,37 +1,23 @@
-"""Dark-industrial HUD visualizer with crisp Turkish font rendering via Pillow."""
+"""Zone and status overlay with crisp Turkish text rendering via Pillow."""
 
 from __future__ import annotations
 
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from src.models import DetectionResult, ItemState, TrackedItemStatus
+from src.handheld import MANUAL_NOTE, HandPhase, HandView
+from src.models import DetectionResult, EventType, ItemState, TrackedItemStatus
+from src.palette import BAD, BG, BUSY, INK, MUTED, OK, STATE_STYLE, TEXT, WARN, format_duration, hex_to_rgb
+from src.tool_catalog import display_name
 
-# Dark-industrial palette (RGB)
-COLOR_BG_DARK = (15, 23, 42)          # #0F172A
-COLOR_SURFACE = (30, 41, 59)          # #1E293B
-COLOR_BORDER = (51, 65, 85)           # #334155
-COLOR_TEXT = (248, 250, 252)          # #F8FAFC
-COLOR_MUTED = (148, 163, 184)         # #94A3B8
-
-COLOR_PRESENT = (16, 185, 129)        # #10B981 Emerald
-COLOR_SUSPECT = (245, 158, 11)        # #F59E0B Amber
-COLOR_MISSING = (239, 68, 68)         # #EF4444 Crimson
-COLOR_OCCLUDED = (56, 189, 248)       # #38BDF8 Sky Blue
-
-STATE_META: Dict[ItemState, Tuple[Tuple[int, int, int], str]] = {
-    ItemState.PRESENT: (COLOR_PRESENT, "YERİNDE"),
-    ItemState.SUSPECT_MISSING: (COLOR_SUSPECT, "ŞÜPHELİ"),
-    ItemState.SUSPECT_RETURNED: (COLOR_SUSPECT, "DÖNÜŞTE"),
-    ItemState.MISSING: (COLOR_MISSING, "EKSİK"),
-    ItemState.OCCLUDED: (COLOR_OCCLUDED, "EL/ENGEL"),
-}
+Box = Tuple[int, int, int, int]
+RGB = Tuple[int, int, int]
 
 _FONT_CANDIDATES_REGULAR = (
     r"C:\Windows\Fonts\segoeui.ttf",
@@ -61,56 +47,14 @@ def load_turkish_font(size: int = 16, bold: bool = False) -> ImageFont.ImageFont
     return ImageFont.load_default()
 
 
-def _text_size(
-    draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont
-) -> Tuple[int, int]:
-    bbox = draw.textbbox((0, 0), text, font=font)
-    return int(bbox[2] - bbox[0]), int(bbox[3] - bbox[1])
-
-
-def _draw_corner_brackets(
-    draw: ImageDraw.ImageDraw,
-    x1: int,
-    y1: int,
-    x2: int,
-    y2: int,
-    color: Tuple[int, int, int, int],
-    length: int = 18,
-    width: int = 3,
-) -> None:
-    """Draw industrial corner brackets around a bounding box."""
-    arm = max(6, min(length, (x2 - x1) // 3, (y2 - y1) // 3))
-    # Top-left
-    draw.line([(x1, y1), (x1 + arm, y1)], fill=color, width=width)
-    draw.line([(x1, y1), (x1, y1 + arm)], fill=color, width=width)
-    # Top-right
-    draw.line([(x2 - arm, y1), (x2, y1)], fill=color, width=width)
-    draw.line([(x2, y1), (x2, y1 + arm)], fill=color, width=width)
-    # Bottom-left
-    draw.line([(x1, y2), (x1 + arm, y2)], fill=color, width=width)
-    draw.line([(x1, y2 - arm), (x1, y2)], fill=color, width=width)
-    # Bottom-right
-    draw.line([(x2 - arm, y2), (x2, y2)], fill=color, width=width)
-    draw.line([(x2, y2 - arm), (x2, y2)], fill=color, width=width)
-
-
-def _format_duration_compact(seconds: float) -> str:
-    sec = max(0, int(round(seconds)))
-    if sec < 60:
-        return f"{sec} sn"
-    minutes, rem = divmod(sec, 60)
-    if minutes < 60:
-        return f"{minutes} dk {rem:02d} sn"
-    hours, minutes = divmod(minutes, 60)
-    return f"{hours} sa {minutes:02d} dk"
-
-
 class FrameVisualizer:
-    """Renders crisp dark-industrial Turkish overlays onto BGR video frames."""
+    """Renders tool zones, labels and an optional status bar onto BGR video frames."""
 
-    def __init__(self, show_scores: bool = True, show_hud: bool = True) -> None:
+    def __init__(self, show_scores: bool = True, show_hud: bool = True, text_scale: float = 1.0) -> None:
         self.show_scores = show_scores
         self.show_hud = show_hud
+        # >1 enlarges labels when the frame will be shown scaled down (desktop panel)
+        self.text_scale = text_scale
 
     def render(
         self,
@@ -123,410 +67,201 @@ class FrameVisualizer:
         align_method: str = "",
         now: Optional[datetime] = None,
         raw_detections: Optional[List[Dict[str, Any]]] = None,
+        idle: bool = False,
     ) -> np.ndarray:
-        """Annotate a BGR frame with HUD bar, zone boxes, badges, and debounce bars."""
+        """Annotate a BGR frame. With idle=True zones are drawn neutral (nothing measured yet)."""
         if frame_bgr is None or frame_bgr.size == 0:
             return frame_bgr
 
         h, w = frame_bgr.shape[:2]
         scale = max(0.75, min(1.4, w / 1280.0))
+        ts = scale * max(0.6, min(2.5, self.text_scale))
+        hud_h = int(round(46 * scale)) if self.show_hud else 0
 
-        hud_h = int(round(48 * scale)) if self.show_hud else 0
-        font_title = load_turkish_font(max(13, int(round(17 * scale))), bold=True)
-        font_hud = load_turkish_font(max(11, int(round(13 * scale))), bold=True)
-        font_hud_reg = load_turkish_font(max(11, int(round(13 * scale))), bold=False)
-        font_label = load_turkish_font(max(11, int(round(13 * scale))), bold=True)
-        font_badge = load_turkish_font(max(10, int(round(12 * scale))), bold=True)
-
-        # Convert BGR -> RGBA for crisp anti-aliased compositing
-        base_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        base_img = Image.fromarray(base_rgb).convert("RGBA")
+        base_img = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)).convert("RGBA")
         overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
 
-        # Count states
-        present_cnt = 0
-        missing_cnt = 0
-        transit_cnt = 0
-        for st in statuses.values():
-            if st.state == ItemState.PRESENT:
-                present_cnt += 1
-            elif st.state == ItemState.MISSING:
-                missing_cnt += 1
-            else:
-                transit_cnt += 1
-
-        # Draw zone overlays first (under top HUD bar)
         for item_id, st in statuses.items():
-            x, y, bw, bh = [int(v) for v in st.bbox]
-            x1 = max(2, min(w - 3, x))
-            y1 = max(hud_h + 2, min(h - 3, y))
-            x2 = max(x1 + 4, min(w - 2, x + bw))
-            y2 = max(y1 + 4, min(h - 2, y + bh))
+            state_hex, state_label = STATE_STYLE.get(st.state, (MUTED, str(st.state.value)))
+            color = hex_to_rgb(MUTED if idle else state_hex)
+            box = self._clip_box(st.bbox, w, h, hud_h)
+            calm = idle or st.state == ItemState.PRESENT
+            self._draw_zone(draw, box, color, ts, fill_alpha=0 if calm else 48, emphasis=not calm)
 
-            color_rgb, state_label = STATE_META.get(
-                st.state, (COLOR_MUTED, str(st.state.value))
-            )
+            pending = not idle and st.state in (ItemState.SUSPECT_MISSING, ItemState.SUSPECT_RETURNED)
+            if pending:
+                self._draw_progress(draw, box, color, ts, st.pending_progress)
 
-            # Tinted fill strength by state
-            if st.state == ItemState.MISSING:
-                fill_alpha = 52
-                border_alpha = 185
-            elif st.state in (ItemState.SUSPECT_MISSING, ItemState.SUSPECT_RETURNED):
-                fill_alpha = 34
-                border_alpha = 175
-            elif st.state == ItemState.OCCLUDED:
-                fill_alpha = 36
-                border_alpha = 180
-            else:
-                fill_alpha = 16
-                border_alpha = 120
+            detail = ""
+            if not idle:
+                if st.state == ItemState.MISSING:
+                    detail = state_label
+                    if st.missing_since and now:
+                        try:
+                            detail += f" {format_duration((now - st.missing_since).total_seconds())}"
+                        except TypeError:
+                            pass
+                elif st.state != ItemState.PRESENT:
+                    detail = state_label
+                elif self.show_scores:
+                    score = detections[item_id].present_score if detections and item_id in detections else st.confidence
+                    detail = f"%{int(round(max(0.0, min(1.0, float(score))) * 100))}"
+            self._draw_tag(draw, box, st.name, detail, color, ts, w, h, hud_h, strong=not calm)
 
-            radius = max(4, int(round(7 * scale)))
-            draw.rounded_rectangle(
-                [x1, y1, x2, y2],
-                radius=radius,
-                fill=(*color_rgb, fill_alpha),
-                outline=(*color_rgb, border_alpha),
-                width=max(1, int(round(1.5 * scale))),
-            )
+        for det in raw_detections or []:
+            bbox = det.get("bbox")
+            if not bbox or len(bbox) != 4:
+                continue
+            color = hex_to_rgb(BUSY)
+            box = self._clip_box(bbox, w, h, hud_h)
+            self._draw_zone(draw, box, color, ts, fill_alpha=0, emphasis=True)
+            name = str(det.get("display_name") or det.get("class_name") or "Nesne")
+            conf = int(round(max(0.0, min(1.0, float(det.get("conf", 0.0)))) * 100))
+            self._draw_tag(draw, box, name, f"%{conf}", color, ts, w, h, hud_h, below=True)
 
-            _draw_corner_brackets(
-                draw,
-                x1,
-                y1,
-                x2,
-                y2,
-                color=(*color_rgb, 245),
-                length=int(round(18 * scale)),
-                width=max(2, int(round(3 * scale))),
-            )
-
-            # Debounce progress bar for transition states
-            if st.state in (ItemState.SUSPECT_MISSING, ItemState.SUSPECT_RETURNED):
-                prog = float(max(0.0, min(1.0, st.pending_progress)))
-                bar_h = max(6, int(round(8 * scale)))
-                pad = max(6, int(round(8 * scale)))
-                bx1 = x1 + pad
-                bx2 = x2 - pad
-                by2 = y2 - pad
-                by1 = by2 - bar_h
-                if bx2 > bx1 + 12 and by1 > y1 + 8:
-                    draw.rounded_rectangle(
-                        [bx1, by1, bx2, by2],
-                        radius=bar_h // 2,
-                        fill=(*COLOR_BG_DARK, 215),
-                        outline=(*COLOR_BORDER, 200),
-                        width=1,
-                    )
-                    fill_w = max(bar_h, int(round((bx2 - bx1) * prog)))
-                    if prog > 0.01:
-                        draw.rounded_rectangle(
-                            [bx1, by1, min(bx2, bx1 + fill_w), by2],
-                            radius=bar_h // 2,
-                            fill=(*COLOR_SUSPECT, 245),
-                        )
-
-            # Resolve confidence score
-            score = st.confidence
-            if detections and item_id in detections:
-                score = detections[item_id].present_score
-            pct = int(round(max(0.0, min(1.0, float(score))) * 100))
-
-            # Build crisp Turkish tag: [Item Name] [Score %] [State Badge]
-            name_txt = st.name
-            score_txt = f"{pct}%" if self.show_scores else ""
-            if st.state == ItemState.MISSING and st.missing_since and now:
-                try:
-                    elapsed = (now - st.missing_since).total_seconds()
-                    badge_txt = f"{state_label} · {_format_duration_compact(elapsed)}"
-                except TypeError:
-                    badge_txt = state_label
-            elif st.state in (ItemState.SUSPECT_MISSING, ItemState.SUSPECT_RETURNED):
-                prog_pct = int(round(max(0.0, min(1.0, st.pending_progress)) * 100))
-                badge_txt = f"{state_label} {prog_pct}%"
-            else:
-                badge_txt = state_label
-
-            nw, nh = _text_size(draw, name_txt, font_label)
-            sw, _ = _text_size(draw, score_txt, font_badge) if score_txt else (0, 0)
-            bw_txt, bh_txt = _text_size(draw, badge_txt, font_badge)
-
-            pad_x = int(round(8 * scale))
-            gap = int(round(7 * scale))
-            badge_pad_x = int(round(7 * scale))
-            tag_h = max(nh, bh_txt) + int(round(10 * scale))
-            tag_w = (
-                pad_x
-                + nw
-                + (gap + sw if score_txt else 0)
-                + gap
-                + bw_txt
-                + badge_pad_x * 2
-                + int(round(4 * scale))
-            )
-
-            # Position tag above bbox if room, else inside top edge of bbox
-            tx1 = x1
-            ty1 = y1 - tag_h - 4
-            if ty1 < hud_h + 4:
-                ty1 = y1 + 4
-            if tx1 + tag_w > w - 4:
-                tx1 = max(4, w - 4 - tag_w)
-            tx2 = min(w - 4, tx1 + tag_w)
-            ty2 = min(h - 4, ty1 + tag_h)
-
-            draw.rounded_rectangle(
-                [tx1, ty1, tx2, ty2],
-                radius=max(4, int(round(5 * scale))),
-                fill=(*COLOR_BG_DARK, 228),
-                outline=(*color_rgb, 210),
-                width=1,
-            )
-
-            # Item name
-            text_y_name = ty1 + (tag_h - nh) // 2 - 1
-            draw.text(
-                (tx1 + pad_x, text_y_name),
-                name_txt,
-                font=font_label,
-                fill=(*COLOR_TEXT, 255),
-            )
-
-            cursor_x = tx1 + pad_x + nw
-            if score_txt:
-                cursor_x += gap
-                text_y_score = ty1 + (tag_h - bh_txt) // 2 - 1
-                draw.text(
-                    (cursor_x, text_y_score),
-                    score_txt,
-                    font=font_badge,
-                    fill=(*COLOR_MUTED, 255),
-                )
-                cursor_x += sw
-
-            # Colored state pill inside the tag
-            px1 = cursor_x + gap
-            py1 = ty1 + 3
-            px2 = tx2 - 3
-            py2 = ty2 - 3
-            if px2 > px1 + 10:
-                draw.rounded_rectangle(
-                    [px1, py1, px2, py2],
-                    radius=max(3, int(round(4 * scale))),
-                    fill=(*color_rgb, 235),
-                )
-                # High-contrast dark text on bright amber/emerald/sky, white on crimson
-                pill_text_color = (
-                    (255, 255, 255, 255)
-                    if st.state == ItemState.MISSING
-                    else (15, 23, 42, 255)
-                )
-                pill_tx = px1 + max(2, ((px2 - px1) - bw_txt) // 2)
-                pill_ty = py1 + max(0, ((py2 - py1) - bh_txt) // 2 - 1)
-                draw.text(
-                    (pill_tx, pill_ty),
-                    badge_txt,
-                    font=font_badge,
-                    fill=pill_text_color,
-                )
-
-            # Subtle central warning marker when MISSING
-            if st.state == ItemState.MISSING and (x2 - x1) >= 70 and (y2 - y1) >= 60:
-                cx = (x1 + x2) // 2
-                cy = (y1 + y2) // 2
-                r = max(14, int(round(18 * scale)))
-                draw.ellipse(
-                    [cx - r, cy - r, cx + r, cy + r],
-                    fill=(*COLOR_MISSING, 185),
-                    outline=(*COLOR_TEXT, 220),
-                    width=2,
-                )
-                cross = max(5, int(round(7 * scale)))
-                draw.line(
-                    [(cx - cross, cy - cross), (cx + cross, cy + cross)],
-                    fill=(255, 255, 255, 245),
-                    width=max(2, int(round(3 * scale))),
-                )
-                draw.line(
-                    [(cx + cross, cy - cross), (cx - cross, cy + cross)],
-                    fill=(255, 255, 255, 245),
-                    width=max(2, int(round(3 * scale))),
-                )
-
-        # Draw live YOLO free-placement raw bounding boxes anywhere in the frame
-        if raw_detections:
-            live_color = (56, 189, 248)  # Sky Cyan for live free-placement detections
-            for det_info in raw_detections:
-                bbox = det_info.get("bbox")
-                if not bbox or len(bbox) != 4:
-                    continue
-                rx_b, ry_b, rw_b, rh_b = (int(v) for v in bbox)
-                x1 = max(2, min(w - 3, rx_b))
-                y1 = max(hud_h + 2, min(h - 3, ry_b))
-                x2 = max(x1 + 4, min(w - 2, rx_b + rw_b))
-                y2 = max(y1 + 4, min(h - 2, ry_b + rh_b))
-
-                disp_name = str(det_info.get("display_name") or det_info.get("class_name") or "Nesne")
-                conf_pct = int(round(max(0.0, min(1.0, float(det_info.get("conf", 0.0)))) * 100))
-                live_tag = f"{disp_name} {conf_pct}%"
-
-                draw.rounded_rectangle(
-                    [x1, y1, x2, y2],
-                    radius=max(4, int(round(6 * scale))),
-                    fill=(*live_color, 20),
-                    outline=(*live_color, 225),
-                    width=max(2, int(round(2.0 * scale))),
-                )
-                _draw_corner_brackets(
-                    draw,
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    color=(*COLOR_PRESENT, 245),
-                    length=int(round(16 * scale)),
-                    width=max(2, int(round(3 * scale))),
-                )
-
-                ltw, lth = _text_size(draw, live_tag, font_label)
-                lpad_x = int(round(8 * scale))
-                ltag_h = lth + int(round(8 * scale))
-                ltag_w = ltw + lpad_x * 2
-                ltx1 = x1
-                lty1 = y2 + 4 if (y2 + 4 + ltag_h < h - 2) else max(hud_h + 4, y1 - ltag_h - 4)
-                if ltx1 + ltag_w > w - 4:
-                    ltx1 = max(4, w - 4 - ltag_w)
-                draw.rounded_rectangle(
-                    [ltx1, lty1, min(w - 4, ltx1 + ltag_w), min(h - 2, lty1 + ltag_h)],
-                    radius=max(4, int(round(5 * scale))),
-                    fill=(12, 74, 110, 232),
-                    outline=(*live_color, 235),
-                    width=1,
-                )
-                draw.text(
-                    (ltx1 + lpad_x, lty1 + (ltag_h - lth) // 2 - 1),
-                    live_tag,
-                    font=font_label,
-                    fill=(*COLOR_TEXT, 255),
-                )
-
-        # Draw top translucent HUD bar
         if self.show_hud:
-            draw.rectangle([0, 0, w, hud_h], fill=(*COLOR_BG_DARK, 224))
-            draw.line([(0, hud_h - 1), (w, hud_h - 1)], fill=(*COLOR_BORDER, 255), width=1)
-
-            # Left: accent dot + title + source
-            lx = int(round(14 * scale))
-            dot_r = max(4, int(round(5 * scale)))
-            dot_cy = hud_h // 2
-            dot_color = COLOR_MISSING if missing_cnt > 0 else COLOR_PRESENT
-            draw.ellipse(
-                [lx, dot_cy - dot_r, lx + dot_r * 2, dot_cy + dot_r],
-                fill=(*dot_color, 255),
-            )
-            lx += dot_r * 2 + int(round(10 * scale))
-
-            title = "ATÖLYE CV TAKİP"
-            tw, th = _text_size(draw, title, font_title)
-            draw.text(
-                (lx, (hud_h - th) // 2 - 1),
-                title,
-                font=font_title,
-                fill=(*COLOR_TEXT, 255),
-            )
-            lx += tw + int(round(14 * scale))
-
-            if source_label:
-                draw.line(
-                    [(lx, int(hud_h * 0.24)), (lx, int(hud_h * 0.76))],
-                    fill=(*COLOR_BORDER, 255),
-                    width=1,
-                )
-                lx += int(round(12 * scale))
-                short_src = source_label if len(source_label) <= 34 else ("..." + source_label[-31:])
-                _, sh = _text_size(draw, short_src, font_hud_reg)
-                draw.text(
-                    (lx, (hud_h - sh) // 2 - 1),
-                    short_src,
-                    font=font_hud_reg,
-                    fill=(*COLOR_MUTED, 255),
-                )
-
-            # Right-aligned pills: Counts, Alignment badge, FPS
-            rx = w - int(round(12 * scale))
-            pill_gap = int(round(8 * scale))
-            pill_h = int(round(28 * scale))
-            pill_y1 = (hud_h - pill_h) // 2
-            pill_y2 = pill_y1 + pill_h
-
-            def _draw_right_pill(
-                text: str,
-                bg_rgb: Tuple[int, int, int],
-                fg_rgb: Tuple[int, int, int],
-                border_rgb: Tuple[int, int, int],
-            ) -> None:
-                nonlocal rx
-                pw, ph = _text_size(draw, text, font_hud)
-                box_w = pw + int(round(18 * scale))
-                px1 = rx - box_w
-                if px1 < lx + 40:
-                    return
-                draw.rounded_rectangle(
-                    [px1, pill_y1, rx, pill_y2],
-                    radius=max(4, int(round(6 * scale))),
-                    fill=(*bg_rgb, 235),
-                    outline=(*border_rgb, 220),
-                    width=1,
-                )
-                draw.text(
-                    (px1 + (box_w - pw) // 2, pill_y1 + (pill_h - ph) // 2 - 1),
-                    text,
-                    font=font_hud,
-                    fill=(*fg_rgb, 255),
-                )
-                rx = px1 - pill_gap
-
-            _draw_right_pill(
-                f"Eksik: {missing_cnt}",
-                (69, 10, 10) if missing_cnt > 0 else COLOR_SURFACE,
-                (252, 165, 165) if missing_cnt > 0 else COLOR_MUTED,
-                COLOR_MISSING if missing_cnt > 0 else COLOR_BORDER,
-            )
-            _draw_right_pill(
-                f"Geçişte: {transit_cnt}",
-                (69, 26, 3) if transit_cnt > 0 else COLOR_SURFACE,
-                (252, 211, 77) if transit_cnt > 0 else COLOR_MUTED,
-                COLOR_SUSPECT if transit_cnt > 0 else COLOR_BORDER,
-            )
-            _draw_right_pill(
-                f"Yerinde: {present_cnt}",
-                (6, 78, 59),
-                (167, 243, 208),
-                COLOR_PRESENT,
-            )
-
-            # Alignment pill
-            method_norm = (align_method or "").strip().lower()
-            if aligned:
-                if "aruco" in method_norm:
-                    align_txt = "ArUco HİZALI"
-                elif "orb" in method_norm:
-                    align_txt = "ORB HİZALI"
-                else:
-                    align_txt = f"HİZALI ({align_method})"
-                _draw_right_pill(align_txt, (12, 74, 110), (186, 230, 253), COLOR_OCCLUDED)
-            else:
-                align_txt = "HAM GÖRÜNTÜ"
-                _draw_right_pill(align_txt, COLOR_SURFACE, COLOR_MUTED, COLOR_BORDER)
-
-            # FPS pill
-            _draw_right_pill(
-                f"{fps:4.1f} FPS",
-                COLOR_SURFACE,
-                COLOR_TEXT,
-                COLOR_BORDER,
-            )
+            self._draw_hud(draw, w, hud_h, scale, statuses, fps, source_label, aligned, align_method)
 
         composited = Image.alpha_composite(base_img, overlay).convert("RGB")
         return cv2.cvtColor(np.asarray(composited), cv2.COLOR_RGB2BGR)
+
+    def render_hand(self, frame_bgr: np.ndarray, view: Optional[HandView], mirror: bool = False) -> np.ndarray:
+        """Outline the tool held up to the camera. mirror=True flips the picture, not the text."""
+        h, w = frame_bgr.shape[:2]
+        frame = cv2.flip(frame_bgr, 1) if mirror else frame_bgr
+        if view is None or view.bbox is None:
+            return frame
+        ts = max(0.75, min(1.4, w / 1280.0)) * max(0.6, min(2.5, self.text_scale))
+        color = BUSY
+        if view.phase == HandPhase.LOGGED:
+            returned = view.event is not None and view.event.event_type == EventType.RETURNED
+            color = OK if returned else WARN
+        x, y, bw, bh = view.bbox
+        box = self._clip_box((w - x - bw if mirror else x, y, bw, bh), w, h, 0)
+
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        self._draw_zone(draw, box, hex_to_rgb(color), ts, fill_alpha=0, emphasis=True)
+        name, score = display_name(view.class_id or ""), f"%{round(view.confidence * 100)}"
+        if view.phase == HandPhase.UNSURE:
+            name, score = "Emin değilim", ""
+        elif view.event is not None and view.event.notes == MANUAL_NOTE:
+            score = ""
+        self._draw_tag(
+            draw, box, name, score, hex_to_rgb(color), ts, w, h, 0,
+            strong=view.phase == HandPhase.LOGGED,
+        )
+        base = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)).convert("RGBA")
+        return cv2.cvtColor(np.asarray(Image.alpha_composite(base, overlay).convert("RGB")), cv2.COLOR_RGB2BGR)
+
+    @staticmethod
+    def _clip_box(bbox: Sequence[float], w: int, h: int, top: int) -> Box:
+        x, y, bw, bh = (int(v) for v in bbox)
+        x1 = max(2, min(w - 7, x))
+        y1 = max(top + 2, min(h - 7, y))
+        return x1, y1, max(x1 + 4, min(w - 2, x + bw)), max(y1 + 4, min(h - 2, y + bh))
+
+    @staticmethod
+    def _draw_zone(
+        draw: ImageDraw.ImageDraw, box: Box, color: RGB, ts: float, fill_alpha: int, emphasis: bool
+    ) -> None:
+        # Dark outer hairline keeps the outline readable on both the bright bench and the dark board
+        x1, y1, x2, y2 = box
+        radius = max(4, int(round(8 * ts)))
+        width = max(2, int(round((2.4 if emphasis else 1.6) * ts)))
+        draw.rounded_rectangle([x1 - 1, y1 - 1, x2 + 1, y2 + 1], radius=radius + 1, outline=(0, 0, 0, 110), width=width + 2)
+        draw.rounded_rectangle(box, radius=radius, fill=(*color, fill_alpha), outline=(*color, 255), width=width)
+
+    @staticmethod
+    def _draw_progress(draw: ImageDraw.ImageDraw, box: Box, color: RGB, ts: float, progress: float) -> None:
+        x1, y1, x2, y2 = box
+        pad, bar_h = int(round(10 * ts)), max(5, int(round(6 * ts)))
+        bx1, bx2, by2 = x1 + pad, x2 - pad, y2 - pad
+        if bx2 <= bx1 + 12 or by2 - bar_h <= y1 + 8:
+            return
+        draw.rounded_rectangle([bx1, by2 - bar_h, bx2, by2], radius=bar_h // 2, fill=(*hex_to_rgb(BG), 210))
+        prog = max(0.0, min(1.0, float(progress)))
+        if prog > 0.01:
+            fill_w = max(bar_h, int(round((bx2 - bx1) * prog)))
+            draw.rounded_rectangle([bx1, by2 - bar_h, min(bx2, bx1 + fill_w), by2], radius=bar_h // 2, fill=(*color, 255))
+
+    @staticmethod
+    def _draw_tag(
+        draw: ImageDraw.ImageDraw,
+        box: Box,
+        name: str,
+        detail: str,
+        color: RGB,
+        ts: float,
+        w: int,
+        h: int,
+        top: int,
+        strong: bool = False,
+        below: bool = False,
+    ) -> None:
+        """Label next to a zone. strong=True fills the tag with the state colour."""
+        x1, y1, _, y2 = box
+        size = max(11, int(round(13 * ts)))
+        f_name, f_detail = load_turkish_font(size, bold=True), load_turkish_font(size, bold=False)
+        pad, gap = int(round(8 * ts)), int(round(7 * ts)) if detail else 0
+        name_w = int(draw.textlength(name, font=f_name))
+        tag_w = pad * 2 + name_w + gap + int(draw.textlength(detail, font=f_detail))
+        tag_h = int(round(size * 1.75))
+
+        tx = max(4, min(x1, w - 4 - tag_w))
+        ty = y2 + 5 if below else y1 - tag_h - 5
+        if below and ty + tag_h > h - 2 or not below and ty < top + 4:
+            ty = y1 + 5
+        ink = hex_to_rgb(INK)
+        bg, fg, sub = ((*color, 255), ink, ink) if strong else ((*hex_to_rgb(BG), 225), hex_to_rgb(TEXT), hex_to_rgb(MUTED))
+        draw.rounded_rectangle([tx, ty, tx + tag_w, ty + tag_h], radius=max(4, int(round(5 * ts))), fill=bg)
+        mid = ty + tag_h / 2
+        draw.text((tx + pad, mid), name, font=f_name, fill=(*fg, 255), anchor="lm")
+        if detail:
+            draw.text((tx + pad + name_w + gap, mid), detail, font=f_detail, fill=(*sub, 255), anchor="lm")
+
+    @staticmethod
+    def _draw_hud(
+        draw: ImageDraw.ImageDraw,
+        w: int,
+        hud_h: int,
+        scale: float,
+        statuses: Dict[str, TrackedItemStatus],
+        fps: float,
+        source_label: str,
+        aligned: bool,
+        align_method: str,
+    ) -> None:
+        present = sum(1 for s in statuses.values() if s.state == ItemState.PRESENT)
+        missing = sum(1 for s in statuses.values() if s.state == ItemState.MISSING)
+        transit = len(statuses) - present - missing
+
+        size = max(11, int(round(14 * scale)))
+        bold, regular = load_turkish_font(size, bold=True), load_turkish_font(size, bold=False)
+        text, muted = (*hex_to_rgb(TEXT), 255), (*hex_to_rgb(MUTED), 255)
+        mid, pad, gap = hud_h / 2, int(round(16 * scale)), int(round(20 * scale))
+        draw.rectangle([0, 0, w, hud_h], fill=(*hex_to_rgb(BG), 235))
+
+        method = (align_method or "").strip().lower()
+        align_txt = "Hizalama yok"
+        if aligned:
+            align_txt = "ArUco hizalı" if "aruco" in method else "ORB hizalı" if "orb" in method else "Hizalı"
+
+        rx = w - pad
+        for txt, fill, fnt in (
+            (f"{missing} eksik", (*hex_to_rgb(BAD), 255) if missing else muted, bold),
+            (f"{transit} geçişte", (*hex_to_rgb(WARN), 255) if transit else muted, bold),
+            (f"{present} yerinde", (*hex_to_rgb(OK), 255) if present else muted, bold),
+            (align_txt, muted, regular),
+            (f"{fps:.1f} FPS", muted, regular),
+        ):
+            draw.text((rx, mid), txt, font=fnt, fill=fill, anchor="rm")
+            rx -= int(draw.textlength(txt, font=fnt)) + gap
+
+        title = "Atölye CV Takip"
+        draw.text((pad, mid), title, font=bold, fill=text, anchor="lm")
+        sx = pad + int(draw.textlength(title, font=bold)) + int(round(14 * scale))
+        short = source_label if len(source_label) <= 34 else "..." + source_label[-31:]
+        if short and sx + draw.textlength(short, font=regular) < rx:
+            draw.text((sx, mid), short, font=regular, fill=muted, anchor="lm")

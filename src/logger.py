@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from src.models import EventType, ItemEvent, ItemState, TrackedItemStatus
+from src.paths import resolve_path
 
 CSV_COLUMNS = [
     "timestamp",
@@ -70,7 +71,7 @@ class EventLogger:
         log_dir: Union[str, Path] = "data/logs",
         session_name: Optional[str] = None,
     ) -> None:
-        self.log_dir = Path(log_dir)
+        self.log_dir = resolve_path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.session_name = session_name or datetime.now().strftime("session_%Y%m%d_%H%M%S")
         self.db_path = self.log_dir / "inventory.db"
@@ -357,6 +358,61 @@ class EventLogger:
                 )
             )
         return events
+
+    def delete_event(self, event: ItemEvent) -> bool:
+        """Remove a wrongly logged event from SQLite and the day's CSV; False if it was not found."""
+        date_str, _csv_row, db_row = self._event_to_records(event)
+        ts_iso, item_id, ev_type = db_row[0], db_row[3], db_row[5]
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("EventLogger kapatılmış; kayıt silinemiyor.")
+            cur = self._conn.execute(
+                """
+                DELETE FROM events WHERE id = (
+                    SELECT MAX(id) FROM events WHERE timestamp = ? AND item_id = ? AND event_type = ?
+                )
+                """,
+                (ts_iso, item_id, ev_type),
+            )
+            self._conn.commit()
+
+            csv_path = self._csv_path_for_date(date_str)
+            if csv_path.is_file():
+                with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+                    rows = list(csv.reader(f))
+                key = [ts_iso, item_id, ev_type]
+                for i in range(len(rows) - 1, 0, -1):
+                    if len(rows[i]) >= 5 and [rows[i][0], rows[i][2], rows[i][4]] == key:
+                        del rows[i]
+                        with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
+                            csv.writer(f).writerows(rows)
+                        break
+        return cur.rowcount > 0
+
+    def get_items_out(self, note_prefix: str) -> Dict[str, datetime]:
+        """Items whose last taken/returned event says they are out: item_id -> when they were taken.
+
+        Only events whose notes start with `note_prefix` count, so tools logged by hand are not
+        mixed up with the ones tracked on the board.
+        """
+        with self._lock:
+            if self._closed:
+                return {}
+            rows = self._conn.execute(
+                """
+                SELECT item_id, event_type, timestamp FROM events
+                WHERE event_type IN (?, ?) AND notes LIKE ?
+                ORDER BY timestamp ASC, id ASC
+                """,
+                (EventType.TAKEN.value, EventType.RETURNED.value, note_prefix + "%"),
+            ).fetchall()
+        out: Dict[str, datetime] = {}
+        for row in rows:
+            if row["event_type"] == EventType.TAKEN.value:
+                out[str(row["item_id"])] = datetime.fromisoformat(row["timestamp"])
+            else:
+                out.pop(str(row["item_id"]), None)
+        return out
 
     def generate_daily_summary(
         self,

@@ -16,6 +16,7 @@ import argparse
 import datetime as dt
 import json
 import math
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -23,7 +24,12 @@ import cv2
 import numpy as np
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_SOURCE_DIR = Path(r"C:\Users\Behzat\Downloads\Mobile Devices")
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.paths import read_image, write_image  # noqa: E402
+
+DEFAULT_SOURCE_DIR = Path.home() / "Downloads" / "Mobile Devices"
 TARGET_DATE = dt.date(2026, 12, 24)
 
 OUT_DEMO_DIR = PROJECT_ROOT / "data" / "demo"
@@ -58,7 +64,7 @@ def load_mta_photo(source_dir: Path, filename: str, expected_date: dt.date = TAR
         raise PermissionError(
             f"Gizlilik koruması: {filename} tarihi {file_date}, beklenen {expected_date}."
         )
-    img = cv2.imread(str(path))
+    img = read_image(path)
     if img is None:
         raise RuntimeError(f"Fotoğraf okunamadı: {path}")
     return img
@@ -590,6 +596,9 @@ def main() -> int:
     args = parser.parse_args()
 
     source_dir = Path(args.source_dir)
+    if not source_dir.is_dir():
+        print(f"[HATA] Kaynak klasör bulunamadı: {source_dir}\n       --source-dir ile ham MTA fotoğraflarının klasörünü verin.")
+        return 1
     OUT_DEMO_DIR.mkdir(parents=True, exist_ok=True)
     OUT_ZONES_PATH.parent.mkdir(parents=True, exist_ok=True)
 
@@ -713,7 +722,7 @@ def main() -> int:
         paste_tool_with_shadow(reference, cutouts[t["item_id"]], tuple(t["bbox"]))
 
     ref_path = OUT_DEMO_DIR / "mta_reference.png"
-    cv2.imwrite(str(ref_path), reference)
+    write_image(ref_path, reference)
     print(f"[OK] Referans görüntü kaydedildi: {ref_path}")
 
     # configs/demo_zones.json (sözleşmeye birebir uygun)

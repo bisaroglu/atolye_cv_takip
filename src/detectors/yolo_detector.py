@@ -1,10 +1,14 @@
-"""Ultralytics YOLOv8/YOLO11 object detector mapped onto calibrated workshop zones."""
+"""YOLO tool recognition, for the whole frame (`scan`) or mapped onto calibrated zones (`detect`).
+
+The shipped models work in two stages: models/mta_best.pt finds tools of any kind and
+models/mta_classifier.pt names them. A single YOLO model that knows several classes also works.
+"""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # CRITICAL: redirect Ultralytics config/cache inside workspace BEFORE importing ultralytics
 os.environ.setdefault(
@@ -15,7 +19,16 @@ os.environ.setdefault(
 import numpy as np
 
 from src.detectors.base import BaseDetector
+from src.detectors.tool_classifier import NONE_CLASS, ToolClassifier
 from src.models import DetectionResult, ZoneSpec
+from src.paths import resolve_path
+from src.tool_catalog import display_name
+
+CLASSIFIER_FILE = "mta_classifier.pt"  # next to the detector weights
+# How sure the first stage has to be that there is a tool at all. Low on purpose: the classifier
+# throws out what is not a tool, but it can never bring back a tool that was not found.
+FINDER_CONF = 0.1
+MAX_TOOLS = 12  # boxes per frame that get classified
 
 
 def _compute_iou_and_containment(
@@ -45,18 +58,18 @@ def _compute_iou_and_containment(
     return float(inter / union), float(inter / area_a)
 
 
-TURKISH_CLASS_LABELS: Dict[str, str] = {
-    "izeltas_tornavida": "İzeltaş Tornavida",
-    "aixun_havya_istasyonu": "AiXun Havya İstasyonu",
-    "pcb_tutucu_mengene": "PCB Tutucu Mengene",
-    "buyutecli_tutucu": "Büyüteçli Tutucu",
-    "multimetre": "Multimetre",
-    "quick_861de_sicak_hava": "Quick 861DE Sıcak Hava",
-    "dewalt_matkap": "DeWalt Akülü Matkap",
-    "kargaburun": "Kargaburun",
-    "sikma_pensesi": "Sıkma Pensesi",
-    "izeltas_sac_makasi": "İzeltaş Sac Makası",
-}
+def _without_repeats(boxes: Sequence[Tuple[float, float, float, float]], names: Sequence[int], scores: Sequence[float]) -> List[int]:
+    """Indices to keep when several boxes, one inside the other, show the same tool."""
+    kept: List[int] = []
+    for i in sorted(range(len(boxes)), key=lambda k: -scores[k]):
+        repeated = any(
+            names[i] == names[j]
+            and max(_compute_iou_and_containment(boxes[i], boxes[j])[1], _compute_iou_and_containment(boxes[j], boxes[i])[1]) >= 0.7
+            for j in kept
+        )
+        if not repeated:
+            kept.append(i)
+    return kept
 
 
 class YOLODetector(BaseDetector):
@@ -70,7 +83,7 @@ class YOLODetector(BaseDetector):
         iou_match_thresh: float = 0.25,
         free_placement: bool = False,
     ) -> None:
-        self.weights_path = Path(weights_path)
+        self.weights_path = resolve_path(weights_path)
         self.zones: List[ZoneSpec] = list(zones) if zones is not None else []
         self.conf_thresh: float = float(conf_thresh)
         self.iou_match_thresh: float = float(iou_match_thresh)
@@ -78,6 +91,7 @@ class YOLODetector(BaseDetector):
         self.last_raw_detections: List[Dict[str, Any]] = []
         self._model: Any = None
         self._class_names: Dict[int, str] = {}
+        self._classifier: Optional[ToolClassifier] = None
 
         self._load_model()
 
@@ -97,49 +111,72 @@ class YOLODetector(BaseDetector):
             self._class_names = {int(k): str(v) for k, v in names.items()}
         elif isinstance(names, (list, tuple)):
             self._class_names = {idx: str(v) for idx, v in enumerate(names)}
+        if len(self._class_names) == 1:
+            self._classifier = ToolClassifier(self.weights_path.with_name(CLASSIFIER_FILE))
+            known = [n for n in self._classifier.class_names if n != NONE_CLASS]
+            self._class_names = dict(enumerate(known))
 
     def set_reference(self, ref_bgr: np.ndarray, zones: List[ZoneSpec]) -> None:
         """Update active zones (YOLO does not require a pixel reference template)."""
         self.zones = list(zones)
 
-    def detect(self, frame_bgr: np.ndarray) -> Dict[str, DetectionResult]:
-        """Run YOLO inference once on frame_bgr and match predictions (zone IoU or free-placement)."""
+    def scan(
+        self, frame_bgr: np.ndarray, conf: Optional[float] = None, alternatives: bool = False
+    ) -> List[Dict[str, Any]]:
+        """Every tool visible anywhere in the frame, most certain first.
+
+        Each entry has bbox (x, y, w, h), class_id, class_name, display_name and conf. With
+        `alternatives`, a box that could be more than one tool is listed once for each of them.
+        """
         if frame_bgr is None or frame_bgr.size == 0:
             raise ValueError("Input frame cannot be None or empty.")
         if self._model is None:
             self._load_model()
+        min_conf = self.conf_thresh if conf is None else conf
 
-        preds_raw = self._model.predict(frame_bgr, conf=self.conf_thresh, verbose=False)
-        parsed_preds: List[Tuple[Tuple[float, float, float, float], float, str, int]] = []
-        raw_list: List[Dict[str, Any]] = []
-
-        if preds_raw:
-            boxes = getattr(preds_raw[0], "boxes", None)
-            if boxes is not None and len(boxes) > 0:
-                xyxy_arr = boxes.xyxy.cpu().numpy()
-                conf_arr = boxes.conf.cpu().numpy()
-                cls_arr = boxes.cls.cpu().numpy().astype(int)
-                for xyxy, conf_val, cls_id in zip(xyxy_arr, conf_arr, cls_arr):
-                    x1, y1, x2, y2 = (float(v) for v in xyxy)
-                    bw = max(1.0, x2 - x1)
-                    bh = max(1.0, y2 - y1)
-                    cls_id_int = int(cls_id)
-                    cls_name = self._class_names.get(cls_id_int, str(cls_id_int))
-                    conf_f = float(conf_val)
-                    parsed_preds.append(((x1, y1, bw, bh), conf_f, cls_name, cls_id_int))
-                    tr_name = TURKISH_CLASS_LABELS.get(cls_name.strip().lower(), cls_name)
-                    raw_list.append(
+        found: List[Dict[str, Any]] = []
+        first_stage = FINDER_CONF if self._classifier else min_conf
+        preds = self._model.predict(frame_bgr, conf=first_stage, max_det=MAX_TOOLS if self._classifier else 100, verbose=False)
+        boxes = getattr(preds[0], "boxes", None) if preds else None
+        if boxes is not None and len(boxes) > 0:
+            corners = boxes.xyxy.cpu().numpy()
+            rects = [(float(x1), float(y1), float(x2 - x1), float(y2 - y1)) for x1, y1, x2, y2 in corners]
+            if self._classifier is None:
+                named = zip(rects, [[(int(c), float(p))] for c, p in zip(boxes.cls.cpu().numpy(), boxes.conf.cpu().numpy())])
+            else:
+                scores = self._classifier.classify(frame_bgr, rects)[:, : len(self._class_names)]
+                keep = 3 if alternatives else 1
+                best = scores.argmax(1)
+                unique = _without_repeats(rects, best, scores.max(1))
+                named = [(rects[k], [(int(i), float(scores[k][i])) for i in np.argsort(-scores[k])[:keep]]) for k in unique]
+            for (x, y, w, h), guesses in named:
+                for class_id, score in guesses:
+                    if score < min_conf:
+                        continue
+                    name = self._class_names.get(class_id, str(class_id))
+                    found.append(
                         {
-                            "bbox": (int(round(x1)), int(round(y1)), int(round(bw)), int(round(bh))),
-                            "class_id": cls_id_int,
-                            "class_name": cls_name,
-                            "display_name": tr_name,
-                            "conf": conf_f,
+                            "bbox": (int(round(x)), int(round(y)), max(1, int(round(w))), max(1, int(round(h)))),
+                            "class_id": class_id,
+                            "class_name": name,
+                            "display_name": display_name(name),
+                            "conf": score,
                         }
                     )
+        found.sort(key=lambda item: item["conf"], reverse=True)
+        self.last_raw_detections = found
+        return found
 
-        raw_list.sort(key=lambda item: item["conf"], reverse=True)
-        self.last_raw_detections = raw_list
+    @property
+    def class_names(self) -> List[str]:
+        return [self._class_names[i] for i in sorted(self._class_names)]
+
+    def detect(self, frame_bgr: np.ndarray) -> Dict[str, DetectionResult]:
+        """Run YOLO inference once on frame_bgr and match predictions (zone IoU or free-placement)."""
+        raw_list = self.scan(frame_bgr)
+        parsed_preds: List[Tuple[Tuple[float, float, float, float], float, str, int]] = [
+            (tuple(float(v) for v in d["bbox"]), d["conf"], d["class_name"], d["class_id"]) for d in raw_list
+        ]
 
         results: Dict[str, DetectionResult] = {}
 

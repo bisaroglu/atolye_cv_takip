@@ -1,540 +1,589 @@
-"""Build a labeled 10-class YOLO training dataset from real TÜBİTAK MTA photos.
+"""Build the YOLO training set: the labelled workshop photos plus "tool held up to the camera" composites.
 
-Outputs:
-  - Labels for real single-tool photos in `data/mta_dataset_raw/labels/{train,val}/`
-  - Domain-randomized multi-object dataset in `data/mta_yolo_synth/`:
-      240 train + 60 val synthetic composite images (640x480)
-      + copies of the labeled real MTA photos
-  - Training config: `configs/mta_yolo_train.yaml`
+The workshop photos show tools lying on the bench or hanging on the board, never in a hand, so a model
+trained on them alone fails in front of a live camera. This script pastes the cut-out tools from
+`data/mta_cutouts/` onto photos of people and rooms and covers part of each tool with a hand.
+
+    python scripts/fetch_training_photos.py       # once: backgrounds and hands
+    python scripts/build_yolo_training_set.py
+
+Inputs
+  data/mta_dataset_raw/       photos and hand-checked labels
+  data/mta_cutouts/<class>/   transparent tool cut-outs taken from those photos
+  --backgrounds               any photos of people and rooms (default: data/training_photos/backgrounds)
+  --hands                     closed hands: name.jpg, name_m.png (hand mask) and name.npy (box and keypoints)
+                              (default: data/training_photos/hands)
+Output
+  data/mta_yolo_synth/images|labels/{train,val}   whole frames for the "where is a tool" model
+  data/mta_yolo_synth/crops/{train,val}/<class>/  close-ups for the "which tool" model, plus `none`
 """
 
 from __future__ import annotations
 
+import argparse
 import math
 import random
 import shutil
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
-import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.generate_demo_scenario import (
-    clean_mask,
-    crop_norm,
-    segment_dewalt_drill,
-    segment_kargaburun,
-    segment_magnifier,
-    segment_multimeter,
-    segment_screwdriver,
-    segment_yellow_bench_tool,
-    tight_crop_rgba,
-)
+from src.detectors.tool_classifier import NONE_CLASS, crop_square
+from src.paths import read_image
+from src.tool_catalog import CLASS_NAMES, TOOLS
 
 RAW_DIR = REPO_ROOT / "data" / "mta_dataset_raw"
+CUTOUT_DIR = REPO_ROOT / "data" / "mta_cutouts"
 SYNTH_DIR = REPO_ROOT / "data" / "mta_yolo_synth"
-TRAIN_YAML = REPO_ROOT / "configs" / "mta_yolo_train.yaml"
+PHOTOS_DIR = REPO_ROOT / "data" / "training_photos"
 
-CLASS_NAMES: List[str] = [
-    "izeltas_tornavida",       # 0
-    "aixun_havya_istasyonu",   # 1
-    "pcb_tutucu_mengene",      # 2
-    "buyutecli_tutucu",        # 3
-    "multimetre",              # 4
-    "quick_861de_sicak_hava",  # 5
-    "dewalt_matkap",           # 6
-    "kargaburun",              # 7
-    "sikma_pensesi",           # 8
-    "izeltas_sac_makasi",      # 9
-]
+FRAME_SIZES = ((640, 480), (640, 360), (640, 360), (640, 480), (480, 640), (640, 640))
+KNUCKLES_CM = 7.0  # index to little finger knuckle, sets the scale between hand and tool
 
-# Real single/dual-tool photos in data/mta_dataset_raw/images/{train,val}
-# Normalized (x0, y0, x1, y1) bounding boxes matching the actual tool location in each photo
-REAL_PHOTO_LABELS: Dict[str, List[Tuple[int, Tuple[float, float, float, float]]]] = {
-    "img_89023.jpg": [(0, (0.40, 0.09, 0.62, 0.88))],
-    "img_89024.jpg": [(0, (0.08, 0.34, 0.90, 0.60))],
-    "img_89026.jpg": [(1, (0.14, 0.25, 0.72, 0.68))],
-    "img_89028.jpg": [(1, (0.06, 0.17, 0.68, 0.92))],
-    "img_89030.jpg": [(2, (0.16, 0.12, 0.70, 0.94))],
-    "img_89031.jpg": [(2, (0.08, 0.12, 0.92, 0.90))],
-    "img_89033.jpg": [(2, (0.04, 0.14, 0.98, 0.96))],
-    "img_89035.jpg": [(3, (0.14, 0.19, 0.76, 0.80))],
-    "img_89036.jpg": [(3, (0.16, 0.16, 0.78, 0.86))],
-    "img_89038.jpg": [
-        (5, (0.15, 0.26, 0.75, 0.72)),
-        (4, (0.72, 0.40, 1.00, 0.66)),
-    ],
-    "img_89040.jpg": [(5, (0.03, 0.20, 0.88, 0.88))],
-    "img_89043.jpg": [(6, (0.19, 0.25, 0.74, 0.98))],
-    "img_89044.jpg": [(6, (0.14, 0.16, 0.86, 0.96))],
-    "img_89045.jpg": [(7, (0.28, 0.28, 0.74, 0.71))],
-    "img_89046.jpg": [(8, (0.26, 0.20, 0.68, 0.86))],
-    "img_89055.jpg": [(9, (0.29, 0.12, 0.62, 0.87))],
-    "img_89056.jpg": [(9, (0.24, 0.10, 0.72, 0.90))],
+# Longest side of each tool in cm, so that hand and tool sizes match
+SIZE_CM: Dict[str, float] = {
+    "izeltas_tornavida": 24, "aixun_havya_istasyonu": 26, "pcb_tutucu_mengene": 28, "buyutecli_tutucu": 24,
+    "multimetre": 19, "quick_861de_sicak_hava": 25, "dewalt_matkap": 23, "kargaburun": 15, "sikma_pensesi": 20,
+    "izeltas_sac_makasi": 25, "yan_keski": 14, "duz_burun_pense": 15, "kablo_siyirma_pensesi": 22,
+    "otomatik_kablo_siyirici": 19, "segman_pensesi": 17, "makas": 21, "maket_bicagi": 16, "cekic": 30, "ege": 26,
+    "cetvel": 36, "kalem_havya": 21, "dc_guc_kaynagi": 28, "elektronik_yuk": 28, "osiloskop": 33,
+    "quick_sicak_hava_kolu": 28, "sutunlu_matkap": 60, "bosch_sicak_hava_tabancasi": 25, "bosch_el_supurgesi": 30,
+    "dewalt_zimpara": 18, "dewalt_sarj_cihazi": 18, "dremel_seti": 40, "bosch_takim_kutusu": 20, "yuz_siperi": 30,
+    "koruyucu_gozluk": 20, "baret": 29, "kulaklik": 21, "lehim_teli": 10, "lehim_pompasi": 19, "duman_emici": 15,
+    "akfix_yapistirici": 17, "bant": 9, "kablo_makarasi": 15, "kesim_mati": 40, "silikon_mat": 38,
+    "parca_kutusu": 17, "hassas_tornavida_seti": 20,
 }
 
+# Where a hand holds the tool, as (x, y) fractions of the cut-out. Tools without an entry are gripped at an edge.
+GRIP: Dict[str, Tuple[float, float]] = {
+    "izeltas_tornavida": (0.5, 0.2), "kargaburun": (0.5, 0.78), "sikma_pensesi": (0.5, 0.78),
+    "izeltas_sac_makasi": (0.45, 0.22), "yan_keski": (0.5, 0.75), "duz_burun_pense": (0.5, 0.78),
+    "kablo_siyirma_pensesi": (0.5, 0.8), "otomatik_kablo_siyirici": (0.45, 0.72), "segman_pensesi": (0.5, 0.78),
+    "makas": (0.5, 0.18), "maket_bicagi": (0.55, 0.75), "cekic": (0.35, 0.75), "ege": (0.5, 0.8),
+    "kalem_havya": (0.2, 0.35), "dewalt_matkap": (0.52, 0.62), "bosch_sicak_hava_tabancasi": (0.45, 0.3),
+    "bosch_el_supurgesi": (0.72, 0.3), "dewalt_zimpara": (0.45, 0.22), "quick_sicak_hava_kolu": (0.4, 0.3),
+}
+GRIP_BY_PHOTO: Dict[Tuple[str, str], Tuple[float, float]] = {
+    ("izeltas_tornavida", "img_89023"): (0.5, 0.8),
+    ("izeltas_tornavida", "img_89024"): (0.2, 0.5),
+    ("izeltas_tornavida", "img_89025"): (0.8, 0.5),
+    ("kargaburun", "img_89045"): (0.2, 0.5),
+    ("izeltas_sac_makasi", "img_89055"): (0.5, 0.78),
+    ("dewalt_matkap", "img_89042"): (0.75, 0.5),
+    ("kalem_havya", "vid_89057_f01750_1"): (0.75, 0.8),
+}
 
-def find_raw_photo(filename: str) -> Tuple[Path, str]:
-    """Locate a photo in train or val split of data/mta_dataset_raw/images."""
-    for split in ("train", "val"):
-        cand = RAW_DIR / "images" / split / filename
-        if cand.is_file():
-            return cand, split
-    raise FileNotFoundError(f"Could not find {filename} in {RAW_DIR}/images/{{train,val}}")
+Label = Tuple[int, float, float, float, float]  # class, x0, y0, x1, y1 in pixels
 
 
-def _load_bgr(path: Path) -> np.ndarray:
-    data = np.frombuffer(path.read_bytes(), dtype=np.uint8)
-    img = cv2.imdecode(data, cv2.IMREAD_COLOR)
-    if img is None:
-        raise RuntimeError(f"Failed to read image: {path}")
+class Cutout(NamedTuple):
+    cls: int
+    photo: str
+    path: Path
+
+
+class Assets(NamedTuple):
+    cutouts: List[List[Cutout]]  # per class
+    weights: List[float]
+    photos: List[Tuple[Path, Path]]
+    backgrounds: List[Path]
+    hands: List[Path]
+
+
+_assets: Optional[Assets] = None
+
+
+def _photo_of(cutout: Path) -> str:
+    return cutout.stem.rpartition("_")[0]
+
+
+def collect_assets(backgrounds: Optional[Path], hands: Optional[Path], exclude: Sequence[str]) -> Assets:
+    """Gather inputs, leaving out photos (and everything cut from them) whose name starts with an `exclude` entry."""
+    held_out = tuple(exclude)
+
+    def usable(name: str) -> bool:
+        return not (held_out and name.startswith(held_out))
+
+    cutouts: List[List[Cutout]] = []
+    weights: List[float] = []
+    for idx, cls in enumerate(CLASS_NAMES):
+        found = [Cutout(idx, _photo_of(p), p) for p in sorted((CUTOUT_DIR / cls).glob("*.webp")) if usable(p.stem)]
+        cutouts.append(found)
+        hand_tool = TOOLS[cls].category in ("el_aleti", "koruyucu") or cls in GRIP
+        weights.append(0.0 if not found else 1.6 if hand_tool else 1.0)
+
+    photos = []
+    for image in sorted((RAW_DIR / "images").rglob("*.*")):
+        label = RAW_DIR / "labels" / image.parent.name / f"{image.stem}.txt"
+        if usable(image.stem) and label.is_file():
+            photos.append((image, label))
+
+    def pictures(folder: Optional[Path]) -> List[Path]:
+        if folder is None:
+            return []
+        return sorted(p for p in folder.rglob("*") if p.suffix.lower() in {".jpg", ".jpeg", ".png"} and not p.stem.endswith("_m"))
+
+    hand_files = [p for p in pictures(hands) if p.with_name(p.stem + "_m.png").is_file() and p.with_suffix(".npy").is_file()]
+    return Assets(cutouts, weights, photos, pictures(backgrounds), hand_files)
+
+
+# --- Reading ----------------------------------------------------------------
+
+
+def _load_rgba(path: Path) -> np.ndarray:
+    img = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_UNCHANGED)
+    if img is None or img.ndim != 3 or img.shape[2] != 4:
+        raise RuntimeError(f"Saydam görüntü okunamadı: {path}")
     return img
 
 
-def _box_to_yolo_line(cls_id: int, xyxy_norm: Tuple[float, float, float, float]) -> str:
-    x0, y0, x1, y1 = xyxy_norm
-    x0 = max(0.0, min(1.0, x0))
-    y0 = max(0.0, min(1.0, y0))
-    x1 = max(0.0, min(1.0, x1))
-    y1 = max(0.0, min(1.0, y1))
-    w = max(0.001, x1 - x0)
-    h = max(0.001, y1 - y0)
-    xc = max(0.0, min(1.0, x0 + w * 0.5))
-    yc = max(0.0, min(1.0, y0 + h * 0.5))
-    return f"{cls_id} {xc:.6f} {yc:.6f} {w:.6f} {h:.6f}"
+class Hand(NamedTuple):
+    image: np.ndarray
+    mask: np.ndarray
+    center: np.ndarray
+    knuckles: np.ndarray  # vector from index to little finger knuckle
 
 
-def _segment_sikma_pensesi(img: np.ndarray) -> np.ndarray:
-    """89046.jpg — yellow-handled crimping pliers on gray pegboard."""
-    crop = crop_norm(img, 0.25, 0.20, 0.69, 0.87)
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    _, s, v = cv2.split(hsv)
-    fg_yellow = s > 65
-    fg_dark = v < 95
-    # Ignore bright pegboard holes (high V, low S)
-    bg_hole = (v > 140) & (s < 40)
-    fg = (fg_yellow | fg_dark) & (~bg_hole)
-    mask = clean_mask(fg.astype(np.uint8) * 255, open_k=3, close_k=9, keep_largest=True)
-    return tight_crop_rgba(crop, mask, pad=6)
+def _load_hand(path: Path) -> Optional[Hand]:
+    image = read_image(path)
+    mask = cv2.imdecode(np.frombuffer(path.with_name(path.stem + "_m.png").read_bytes(), np.uint8), cv2.IMREAD_GRAYSCALE)
+    pts = np.load(path.with_suffix(".npy"))[2:]
+    if image is None or mask is None or len(pts) != 21:
+        return None
+    # Some masks spill over to the face behind the hand; those are useless as a hand
+    low, high = pts.min(0), pts.max(0)
+    size = max(high - low)
+    x0, y0 = np.maximum(0, low - 0.45 * size).astype(int)
+    x1, y1 = (high + 0.45 * size).astype(int)
+    if mask[y0:y1, x0:x1].sum() < 0.72 * mask.sum() or np.linalg.norm(pts[17] - pts[5]) < 0.18 * size:
+        return None
+    return Hand(image, mask, pts[[5, 8, 12, 17, 20, 9, 13]].mean(0), pts[17] - pts[5])
 
 
-def _segment_quick_861de(img: np.ndarray) -> np.ndarray:
-    """89038.jpg — Quick 861DE hot air station front box on yellow bench."""
-    crop = crop_norm(img, 0.14, 0.25, 0.75, 0.72)
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    h_ch, s_ch, v_ch = cv2.split(hsv)
-    lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)
-    _, _, b_ch = cv2.split(lab)
-    bg_yellow = (h_ch >= 15) & (h_ch <= 40) & (s_ch >= 90) & (v_ch >= 95) & (b_ch >= 145)
-    fg = ~bg_yellow
-    # Keep solid central device body cleanly
-    mask = clean_mask(fg.astype(np.uint8) * 255, open_k=5, close_k=11, keep_largest=True)
-    return tight_crop_rgba(crop, mask, pad=6)
+# --- Drawing ----------------------------------------------------------------
 
 
-def _segment_aixun_station(img: np.ndarray) -> np.ndarray:
-    """89026.jpg — AiXun dual-channel soldering station (top-down cutout)."""
-    crop = crop_norm(img, 0.17, 0.25, 0.69, 0.68)
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    h_ch, s_ch, v_ch = cv2.split(hsv)
-    lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)
-    _, _, b_ch = cv2.split(lab)
-    bg_yellow = (h_ch >= 16) & (h_ch <= 40) & (s_ch >= 88) & (v_ch >= 92) & (b_ch >= 142)
-    fg = ~bg_yellow
-    mask = clean_mask(fg.astype(np.uint8) * 255, open_k=5, close_k=13, keep_largest=True)
-    return tight_crop_rgba(crop, mask, pad=6)
+def _photo_noise(img: np.ndarray, rng: random.Random, strength: float = 1.0) -> np.ndarray:
+    """Brightness, contrast, white balance and saturation change of a BGR image."""
+    gains = np.array([rng.uniform(1 - 0.13 * strength, 1 + 0.13 * strength) for _ in range(3)])
+    gain, bias = rng.uniform(1 - 0.3 * strength, 1 + 0.25 * strength), rng.uniform(-18, 18) * strength
+    gamma = math.exp(rng.uniform(-0.35, 0.35) * strength)
+    ramp = np.arange(256) / 255.0
+    lut = np.stack([np.clip((ramp**gamma) * 255 * gain * g + bias, 0, 255) for g in gains], axis=1).astype(np.uint8)
+    out = cv2.LUT(img, lut.reshape(256, 1, 3))
+    grey = cv2.cvtColor(cv2.cvtColor(out, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+    sat = rng.uniform(1 - 0.35 * strength, 1 + 0.25 * strength)
+    return cv2.addWeighted(out, sat, grey, 1 - sat, 0)
 
 
-def _segment_pcb_mengene(img: np.ndarray) -> np.ndarray:
-    """89033.jpg — blue/black PCB holder vise on yellow bench."""
-    crop = crop_norm(img, 0.04, 0.14, 0.98, 0.97)
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    h_ch, s_ch, v_ch = cv2.split(hsv)
-    lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)
-    _, _, b_ch = cv2.split(lab)
-    bg_yellow = (h_ch >= 15) & (h_ch <= 40) & (s_ch >= 85) & (v_ch >= 90) & (b_ch >= 140)
-    fg_blue = (h_ch >= 95) & (h_ch <= 135) & (s_ch >= 60)
-    fg_dark = v_ch < 75
-    fg = (~bg_yellow) | fg_blue | fg_dark
-    # Mask top-right background bench mat/outlet region softly
-    ch, cw = crop.shape[:2]
-    fg[: int(ch * 0.16), : int(cw * 0.30)] = False
-    fg[: int(ch * 0.25), int(cw * 0.68) :] = False
-    mask = clean_mask(fg.astype(np.uint8) * 255, open_k=5, close_k=11, keep_largest=True)
-    return tight_crop_rgba(crop, mask, pad=6)
+def _paste(frame: np.ndarray, patch: np.ndarray, alpha: np.ndarray) -> None:
+    ys, xs = np.where(alpha.max(1) > 0)[0], np.where(alpha.max(0) > 0)[0]
+    if len(ys) == 0:
+        return
+    box = np.s_[ys[0] : ys[-1] + 1, xs[0] : xs[-1] + 1]
+    a = cv2.merge([alpha[box]] * 3).astype(np.uint16)
+    frame[box] = ((patch[box] * a + frame[box] * (255 - a)) // 255).astype(np.uint8)
 
 
-def extract_tool_cutouts() -> Tuple[Dict[int, List[np.ndarray]], np.ndarray, np.ndarray]:
-    """Extract RGBA cutouts for all 10 MTA tool classes + pegboard/bench texture patches."""
-    cutouts: Dict[int, List[np.ndarray]] = {i: [] for i in range(len(CLASS_NAMES))}
-
-    def load_raw(name: str) -> np.ndarray:
-        path, _ = find_raw_photo(name)
-        return _load_bgr(path)
-
-    img_89023 = load_raw("img_89023.jpg")
-    img_89024 = load_raw("img_89024.jpg")
-    img_89026 = load_raw("img_89026.jpg")
-    img_89033 = load_raw("img_89033.jpg")
-    img_89035 = load_raw("img_89035.jpg")
-    img_89038 = load_raw("img_89038.jpg")
-    img_89043 = load_raw("img_89043.jpg")
-    img_89045 = load_raw("img_89045.jpg")
-    img_89046 = load_raw("img_89046.jpg")
-    img_89055 = load_raw("img_89055.jpg")
-
-    # 0: izeltas_tornavida (vertical + rotated horizontal view)
-    cutouts[0].append(segment_screwdriver(img_89023))
-    cutouts[0].append(cv2.rotate(cutouts[0][0], cv2.ROTATE_90_CLOCKWISE))
-    # Horizontal natural photo crop too
-    c24 = crop_norm(img_89024, 0.08, 0.34, 0.90, 0.60)
-    hsv24 = cv2.cvtColor(c24, cv2.COLOR_BGR2HSV)
-    m24 = clean_mask((hsv24[:, :, 1] > 55).astype(np.uint8) * 255, open_k=3, close_k=9, keep_largest=True)
-    cutouts[0].append(tight_crop_rgba(c24, m24, pad=6))
-
-    # 1: aixun_havya_istasyonu
-    cutouts[1].append(_segment_aixun_station(img_89026))
-    # Slightly trimmed upright-oriented copy
-    cutouts[1].append(cv2.rotate(cutouts[1][0], cv2.ROTATE_90_COUNTERCLOCKWISE))
-
-    # 2: pcb_tutucu_mengene
-    cutouts[2].append(_segment_pcb_mengene(img_89033))
-
-    # 3: buyutecli_tutucu
-    cutouts[3].append(segment_magnifier(img_89035))
-
-    # 4: multimetre
-    cutouts[4].append(segment_multimeter(img_89038))
-
-    # 5: quick_861de_sicak_hava
-    cutouts[5].append(_segment_quick_861de(img_89038))
-
-    # 6: dewalt_matkap
-    cutouts[6].append(segment_dewalt_drill(img_89043))
-
-    # 7: kargaburun
-    cutouts[7].append(segment_kargaburun(img_89045))
-
-    # 8: sikma_pensesi
-    cutouts[8].append(_segment_sikma_pensesi(img_89046))
-
-    # 9: izeltas_sac_makasi
-    cutouts[9].append(
-        segment_yellow_bench_tool(
-            img_89055, (0.29, 0.12, 0.62, 0.87), keep_largest=True, close_k=9, shadow_protect=True
-        )
-    )
-
-    pegboard_patch = crop_norm(img_89046, 0.02, 0.06, 0.28, 0.90)
-    bench_patch = crop_norm(img_89055, 0.65, 0.12, 0.94, 0.56)
-    return cutouts, pegboard_patch, bench_patch
-
-
-def generate_background(
-    rng: random.Random,
-    np_rng: np.random.Generator,
-    pegboard_patch: np.ndarray,
-    bench_patch: np.ndarray,
-    w: int = 640,
-    h: int = 480,
+def _tool_matrix(
+    shape: Tuple[int, int], anchor: Tuple[float, float], target: Tuple[float, float], scale: float, angle: float,
+    flip: bool, rng: random.Random,
 ) -> np.ndarray:
-    """Create a domain-randomized background (MTA pegboard, yellow bench, wood/desk, neutral office)."""
-    kind = rng.choice(["pegboard", "yellow_bench", "split_mta", "neutral_desk", "wood_desk", "dark_office"])
+    """Homography that puts `anchor` of the cut-out on `target`, scaled, turned and slightly tilted."""
+    h, w = shape
+    jitter = 0.09
+    src = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+    size = min(w, h)
+    dst = src + np.float32([[rng.uniform(-jitter, jitter) * size for _ in range(2)] for _ in range(4)])
+    tilt = cv2.getPerspectiveTransform(src, dst)
+    ax, ay = cv2.perspectiveTransform(np.float32([[anchor]]), tilt)[0, 0]
+    c, s = math.cos(angle) * scale, math.sin(angle) * scale
+    squeeze = rng.uniform(0.82, 1.0)  # foreshortening
+    move_back = np.array([[1, 0, target[0]], [0, 1, target[1]], [0, 0, 1]], float)
+    turn = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]], float)
+    mirror = np.array([[-squeeze if flip else squeeze, 0, 0], [0, 1, 0], [0, 0, 1]], float)
+    move = np.array([[1, 0, -ax], [0, 1, -ay], [0, 0, 1]], float)
+    return move_back @ turn @ mirror @ move @ tilt
 
-    if kind == "pegboard":
-        ph, pw = pegboard_patch.shape[:2]
-        tw = max(100, int(round(pw * (h / float(ph)) * rng.uniform(0.6, 1.1))))
-        tile = cv2.resize(pegboard_patch, (tw, h), interpolation=cv2.INTER_AREA)
-        flip = cv2.flip(tile, 1)
-        pieces = [tile if i % 2 == 0 else flip for i in range((w // tw) + 2)]
-        bg = np.hstack(pieces)[:, :w]
-        bg = cv2.convertScaleAbs(bg, alpha=rng.uniform(0.65, 1.15), beta=rng.uniform(-25, 25))
-    elif kind == "yellow_bench":
-        med = np.median(bench_patch.reshape(-1, 3), axis=0).astype(np.float32)
-        med *= np_rng.uniform(0.75, 1.15, size=3)
-        bg = np.full((h, w, 3), np.clip(med, 0, 255), dtype=np.float32)
-        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-        grad = rng.uniform(0.85, 1.05) + rng.uniform(-0.18, 0.18) * (yy / h)
-        bg = np.clip(bg * grad[:, :, None] + np_rng.normal(0, 4.0, (h, w, 1)), 0, 255).astype(np.uint8)
-    elif kind == "split_mta":
-        split_y = rng.randint(int(h * 0.42), int(h * 0.58))
-        bg = np.zeros((h, w, 3), dtype=np.uint8)
-        tw = max(90, int(round(pegboard_patch.shape[1] * (split_y / float(pegboard_patch.shape[0])))))
-        tile = cv2.resize(pegboard_patch, (tw, split_y), interpolation=cv2.INTER_AREA)
-        flip = cv2.flip(tile, 1)
-        bg[:split_y] = np.hstack([tile if i % 2 == 0 else flip for i in range((w // tw) + 2)])[:, :w]
-        bg[:split_y] = cv2.convertScaleAbs(bg[:split_y], alpha=rng.uniform(0.72, 1.0), beta=rng.uniform(-18, 5))
-        med = np.median(bench_patch.reshape(-1, 3), axis=0).astype(np.float32)
-        bg[split_y:] = np.clip(med * rng.uniform(0.85, 1.1), 0, 255).astype(np.uint8)
-        cv2.rectangle(bg, (0, split_y - 3), (w, split_y + 3), (60, 64, 70), -1)
-    elif kind == "wood_desk":
-        base = np.array([rng.randint(60, 125), rng.randint(95, 165), rng.randint(135, 210)], dtype=np.float32)
-        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-        grain = 12.0 * np.sin(yy * rng.uniform(0.08, 0.25) + 3.0 * np.sin(xx * 0.02))
-        noise = np_rng.normal(0, 4.5, (h, w))
-        bg = np.clip(base[None, None, :] + (grain + noise)[:, :, None], 0, 255).astype(np.uint8)
-    elif kind == "dark_office":
-        base = np.array([rng.randint(35, 90), rng.randint(38, 95), rng.randint(42, 100)], dtype=np.float32)
-        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-        cx, cy = rng.uniform(0.2, 0.8) * w, rng.uniform(0.2, 0.8) * h
-        rad = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2) / max(w, h)
-        light = 1.25 - 0.55 * rad
-        bg = np.clip(base * light[:, :, None] + np_rng.normal(0, 5.0, (h, w, 1)), 0, 255).astype(np.uint8)
-    else:  # neutral_desk
-        val = rng.randint(130, 215)
-        tint = np_rng.integers(-18, 19, size=3)
-        base = np.clip(np.array([val, val, val]) + tint, 40, 240).astype(np.float32)
-        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-        grad = 1.08 - 0.20 * (yy / h)
-        bg = np.clip(base * grad[:, :, None] + np_rng.normal(0, 4.0, (h, w, 1)), 0, 255).astype(np.uint8)
 
-    # Occasional subtle clutter lines/rectangles for robustness against room backgrounds
+def _grip_point(cut: Cutout, rgba: np.ndarray, rng: random.Random) -> Tuple[float, float]:
+    cls = CLASS_NAMES[cut.cls]
+    h, w = rgba.shape[:2]
+    known = GRIP_BY_PHOTO.get((cls, cut.path.stem)) or GRIP_BY_PHOTO.get((cls, cut.photo)) or GRIP.get(cls)
+    if known and rng.random() < 0.85:
+        return (known[0] + rng.uniform(-0.08, 0.08)) * w, (known[1] + rng.uniform(-0.1, 0.1)) * h
+    ys, xs = np.where(rgba[..., 3] > 60)
+    if known:
+        i = rng.randrange(len(xs))
+        return float(xs[i]), float(ys[i])
+    # Boxes, spools and helmets: held by an edge, more often from below
+    theta = rng.gauss(math.pi / 2, 1.1)
+    along = xs * math.cos(theta) + ys * math.sin(theta)
+    i = int(np.argsort(along)[-1 - rng.randrange(max(1, len(along) // 30))])
+    return float(xs[i]), float(ys[i])
+
+
+def _draw_tool(
+    frame: np.ndarray, cut: Cutout, rng: random.Random, px_per_cm: float, target: Tuple[float, float],
+    angle: float, grip: bool,
+) -> Tuple[Optional[Label], np.ndarray]:
+    """Paste a tool; returns its label (None if hardly visible) and its alpha in the frame."""
+    fh, fw = frame.shape[:2]
+    rgba = _load_rgba(cut.path)
+    h, w = rgba.shape[:2]
+    length = SIZE_CM[CLASS_NAMES[cut.cls]] * rng.uniform(0.8, 1.3) * px_per_cm
+    length = min(length, rng.uniform(0.7, 1.15) * max(fh, fw) * 0.85)
+    scale = max(34.0, length) / max(h, w)
+    anchor = _grip_point(cut, rgba, rng) if grip else (w / 2, h / 2)
+    m = _tool_matrix((h, w), anchor, target, scale, angle, rng.random() < 0.5, rng)
+
+    bgr = _photo_noise(rgba[..., :3], rng)
+    if scale < 0.6:  # warping alone would alias
+        bgr = cv2.GaussianBlur(bgr, (0, 0), 0.35 / scale)
+    patch = cv2.warpPerspective(bgr, m, (fw, fh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    alpha = cv2.warpPerspective(rgba[..., 3], m, (fw, fh), flags=cv2.INTER_LINEAR)
     if rng.random() < 0.45:
-        for _ in range(rng.randint(1, 3)):
-            color = tuple(int(c) for c in np_rng.integers(30, 210, size=3))
-            x1, y1 = rng.randint(0, w - 1), rng.randint(0, h - 1)
-            x2, y2 = rng.randint(0, w - 1), rng.randint(0, h - 1)
-            if rng.random() < 0.5:
-                cv2.line(bg, (x1, y1), (x2, y2), color, rng.randint(1, 4))
-            else:
-                cv2.rectangle(bg, (x1, y1), (x2, y2), color, -1 if rng.random() < 0.25 else 2)
-        bg = cv2.GaussianBlur(bg, (3, 3), 0.7)
+        k = rng.choice((3, 3, 5))
+        patch, alpha = cv2.GaussianBlur(patch, (k, k), 0), cv2.GaussianBlur(alpha, (3, 3), 0)
+    _paste(frame, patch, alpha)
 
-    return bg
+    corners = cv2.perspectiveTransform(np.float32([[[0, 0]], [[w, 0]], [[w, h]], [[0, h]]]), m)
+    solid = alpha > 50
+    ys, xs = np.where(solid.any(1))[0], np.where(solid.any(0))[0]
+    if len(ys) == 0:
+        return None, alpha
+    full = float((rgba[..., 3] > 50).mean()) * abs(cv2.contourArea(corners))
+    if solid.sum() < 0.45 * full or xs[-1] - xs[0] < 12 or ys[-1] - ys[0] < 12:
+        return None, alpha
+    return (cut.cls, float(xs[0]), float(ys[0]), float(xs[-1] + 1), float(ys[-1] + 1)), alpha
 
 
-def augment_tool_rgba(rgba: np.ndarray, rng: random.Random, np_rng: np.random.Generator) -> np.ndarray:
-    """Apply random flip, rotation, and color/brightness jitter to an RGBA cutout."""
-    out = rgba.copy()
+def _cover(img: np.ndarray, size: Tuple[int, int], rng: random.Random, min_part: float = 0.6) -> np.ndarray:
+    """2x3 matrix that fills a frame of `size` with a random part of the image, mirrored half of the time."""
+    fw, fh = size
+    h, w = img.shape[:2]
+    scale = max(fw / w, fh / h) / rng.uniform(min_part, 1.0)
+    dx, dy = rng.uniform(0, w * scale - fw), rng.uniform(0, h * scale - fh)
     if rng.random() < 0.5:
-        out = cv2.flip(out, 1)
-
-    angle = rng.uniform(-35.0, 35.0)
-    sh, sw = out.shape[:2]
-    mat = cv2.getRotationMatrix2D((sw * 0.5, sh * 0.5), angle, 1.0)
-    cos_a = abs(mat[0, 0])
-    sin_a = abs(mat[0, 1])
-    nw = max(1, int(math.ceil(sh * sin_a + sw * cos_a)))
-    nh = max(1, int(math.ceil(sh * cos_a + sw * sin_a)))
-    mat[0, 2] += (nw * 0.5) - (sw * 0.5)
-    mat[1, 2] += (nh * 0.5) - (sh * 0.5)
-    out = cv2.warpAffine(out, mat, (nw, nh), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0, 0))
-
-    # Color / illumination jitter on BGR channels only
-    bgr = out[:, :, :3].astype(np.float32)
-    alpha = out[:, :, 3]
-    gain = rng.uniform(0.75, 1.25)
-    bias = rng.uniform(-18.0, 18.0)
-    bgr = np.clip(bgr * gain + bias, 0, 255)
-
-    # Mild HSV saturation/hue jitter
-    hsv = cv2.cvtColor(bgr.astype(np.uint8), cv2.COLOR_BGR2HSV).astype(np.float32)
-    hsv[:, :, 0] = (hsv[:, :, 0] + rng.uniform(-4.0, 4.0)) % 180.0
-    hsv[:, :, 1] = np.clip(hsv[:, :, 1] * rng.uniform(0.80, 1.20), 0, 255)
-    bgr_jit = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
-
-    # Re-tighten crop to rotated non-zero alpha mask
-    ys, xs = np.where(alpha > 32)
-    if len(xs) > 0 and len(ys) > 0:
-        x0, x1 = int(xs.min()), int(xs.max()) + 1
-        y0, y1 = int(ys.min()), int(ys.max()) + 1
-        return np.dstack([bgr_jit[y0:y1, x0:x1], alpha[y0:y1, x0:x1]])
-    return np.dstack([bgr_jit, alpha])
+        return np.array([[-scale, 0, w * scale - dx], [0, scale, -dy]])
+    return np.array([[scale, 0, -dx], [0, scale, -dy]])
 
 
-def _iou_xyxy(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int]) -> float:
-    ax0, ay0, ax1, ay1 = a
-    bx0, by0, bx1, by1 = b
-    ix0, iy0 = max(ax0, bx0), max(ay0, by0)
-    ix1, iy1 = min(ax1, bx1), min(ay1, by1)
-    if ix1 <= ix0 or iy1 <= iy0:
+# --- Scenes -----------------------------------------------------------------
+
+
+def _pick_cutout(rng: random.Random) -> Cutout:
+    assert _assets is not None
+    cls = rng.choices(range(len(CLASS_NAMES)), weights=_assets.weights)[0]
+    photos = sorted({c.photo for c in _assets.cutouts[cls]})  # pick by photo: six cut-outs of one frame count once
+    photo = rng.choice(photos)
+    return rng.choice([c for c in _assets.cutouts[cls] if c.photo == photo])
+
+
+def _background(size: Tuple[int, int], rng: random.Random) -> np.ndarray:
+    assert _assets is not None
+    if not _assets.backgrounds:
+        tone = np.array([rng.randrange(256) for _ in range(3)], np.uint8)
+        return np.tile(tone, (size[1], size[0], 1))
+    img = read_image(rng.choice(_assets.backgrounds))
+    frame = cv2.warpAffine(img, _cover(img, size, rng), size, flags=cv2.INTER_LINEAR)
+    return _photo_noise(frame, rng, 0.6)
+
+
+def _axis_angle(cut: Cutout) -> float:
+    """Angle of the long axis of the cut-out."""
+    rgba = _load_rgba(cut.path)
+    ys, xs = np.where(rgba[::4, ::4, 3] > 60)
+    if len(xs) < 5:
         return 0.0
-    inter = (ix1 - ix0) * (iy1 - iy0)
-    area_a = max(1, (ax1 - ax0) * (ay1 - ay0))
-    area_b = max(1, (bx1 - bx0) * (by1 - by0))
-    return float(inter / (area_a + area_b - inter))
+    pts = np.stack([xs, ys], 1).astype(float)
+    _, _, vt = np.linalg.svd(pts - pts.mean(0), full_matrices=False)
+    return math.atan2(vt[0][1], vt[0][0])
 
 
-def compose_sample(
-    cutouts: Dict[int, List[np.ndarray]],
-    pegboard_patch: np.ndarray,
-    bench_patch: np.ndarray,
-    rng: random.Random,
-    np_rng: np.random.Generator,
-    w: int = 640,
-    h: int = 480,
-) -> Tuple[np.ndarray, List[str]]:
-    """Compose one domain-randomized 640x480 image with 1–4 non-overlapping tools."""
-    canvas = generate_background(rng, np_rng, pegboard_patch, bench_patch, w=w, h=h)
-    num_tools = rng.randint(1, 4)
-    chosen_classes = rng.choices(range(len(CLASS_NAMES)), k=num_tools)
-    placed_boxes: List[Tuple[int, int, int, int]] = []
-    label_lines: List[str] = []
+def _tool_angle(cut: Cutout, knuckles: np.ndarray, rng: random.Random) -> float:
+    """A closed hand holds a handle along its knuckles; sometimes the wrist is turned any way."""
+    if CLASS_NAMES[cut.cls] not in GRIP or rng.random() < 0.25:
+        return rng.gauss(0, 0.45) if rng.random() < 0.6 else rng.uniform(-math.pi, math.pi)
+    along = math.atan2(knuckles[1], knuckles[0]) - _axis_angle(cut)
+    return along + (math.pi if rng.random() < 0.5 else 0.0) + rng.gauss(0, 0.3)
 
-    for cls_id in chosen_classes:
-        src_rgba = rng.choice(cutouts[cls_id])
-        tool_rgba = augment_tool_rgba(src_rgba, rng, np_rng)
-        th, tw = tool_rgba.shape[:2]
 
-        # Target longest side between 20% and 68% of canvas height
-        target_max = rng.uniform(0.22, 0.66) * h if num_tools <= 2 else rng.uniform(0.20, 0.48) * h
-        scale = target_max / max(float(tw), float(th), 1.0)
-        nw = max(24, min(w - 16, int(round(tw * scale))))
-        nh = max(24, min(h - 16, int(round(th * scale))))
-        if nw >= w - 8 or nh >= h - 8:
+def _visible_after(label: Label, tool: np.ndarray, hand: np.ndarray) -> bool:
+    x0, y0, x1, y1 = (int(v) for v in label[1:])
+    area = tool[y0:y1, x0:x1] > 50
+    return bool((area & (hand[y0:y1, x0:x1] < 128)).sum() >= 0.42 * max(1, area.sum()))
+
+
+def _scene_selfie(size: Tuple[int, int], rng: random.Random, with_tool: bool = True) -> Tuple[np.ndarray, List[Label]]:
+    """A person holds a closed hand up to the camera; the tool goes behind the fingers."""
+    assert _assets is not None
+    for _ in range(12):
+        hand = _load_hand(rng.choice(_assets.hands))
+        if hand is None:
             continue
-
-        resized = cv2.resize(tool_rgba, (nw, nh), interpolation=cv2.INTER_AREA)
-
-        # Find non-overlapping position
-        placed: Optional[Tuple[int, int, int, int]] = None
-        for _ in range(25):
-            px = rng.randint(4, w - nw - 4)
-            py = rng.randint(4, h - nh - 4)
-            cand = (px, py, px + nw, py + nh)
-            if all(_iou_xyxy(cand, prev) < 0.03 for prev in placed_boxes):
-                placed = cand
-                break
-        if placed is None:
+        m = _cover(hand.image, size, rng, 0.72)
+        center = m[:, :2] @ hand.center + m[:, 2]
+        if not (0.08 * size[0] < center[0] < 0.92 * size[0] and 0.08 * size[1] < center[1] < 0.92 * size[1]):
             continue
-
-        px, py, px2, py2 = placed
-        alpha = resized[:, :, 3:4].astype(np.float32) / 255.0
-        rgb = resized[:, :, :3].astype(np.float32)
-
-        # Soft drop shadow
-        sx0, sy0 = min(w - 1, px + 4), min(h - 1, py + 5)
-        sx1, sy1 = min(w, px2 + 4), min(h, py2 + 5)
-        if sx1 > sx0 and sy1 > sy0:
-            a_sh = alpha[: sy1 - sy0, : sx1 - sx0, 0]
-            sh_blur = cv2.GaussianBlur(a_sh, (9, 9), 2.5) * rng.uniform(0.22, 0.40)
-            roi_sh = canvas[sy0:sy1, sx0:sx1].astype(np.float32)
-            canvas[sy0:sy1, sx0:sx1] = np.clip(roi_sh * (1.0 - sh_blur[:, :, None]), 0, 255).astype(np.uint8)
-
-        roi = canvas[py:py2, px:px2].astype(np.float32)
-        canvas[py:py2, px:px2] = np.clip(rgb * alpha + roi * (1.0 - alpha), 0, 255).astype(np.uint8)
-
-        placed_boxes.append(placed)
-        label_lines.append(_box_to_yolo_line(cls_id, (px / w, py / h, px2 / w, py2 / h)))
-
-    # Mild sensor blur / noise
-    if rng.random() < 0.35:
-        canvas = cv2.GaussianBlur(canvas, (3, 3), rng.uniform(0.4, 0.9))
-    if rng.random() < 0.35:
-        sigma = rng.uniform(2.0, 7.0)
-        canvas = np.clip(canvas.astype(np.float32) + np_rng.normal(0, sigma, canvas.shape), 0, 255).astype(np.uint8)
-
-    return canvas, label_lines
+        scene = _photo_noise(cv2.warpAffine(hand.image, m, size, flags=cv2.INTER_CUBIC), rng, 0.6)
+        if not with_tool:
+            return scene, []
+        mask = cv2.warpAffine(hand.mask, m, size, flags=cv2.INTER_LINEAR)
+        knuckles = m[:, :2] @ hand.knuckles
+        frame, cut = scene.copy(), _pick_cutout(rng)
+        px_per_cm = float(np.linalg.norm(knuckles)) / KNUCKLES_CM * rng.uniform(0.75, 1.2)
+        label, alpha = _draw_tool(frame, cut, rng, px_per_cm, tuple(center), _tool_angle(cut, knuckles, rng), True)
+        if label is None or not _visible_after(label, alpha, mask):
+            continue
+        _paste(frame, scene, cv2.GaussianBlur(mask, (3, 3), 0))
+        return frame, [label]
+    return _background(size, rng), []
 
 
-def write_real_labels_and_copy(synth_dir: Path) -> Tuple[int, int]:
-    """Write real YOLO .txt labels into data/mta_dataset_raw/labels and copy into synth dataset."""
-    copied_train = 0
-    copied_val = 0
-    for filename, annots in REAL_PHOTO_LABELS.items():
-        img_path, split = find_raw_photo(filename)
-        raw_lbl_dir = RAW_DIR / "labels" / split
-        raw_lbl_dir.mkdir(parents=True, exist_ok=True)
+def _scene_room(size: Tuple[int, int], rng: random.Random, hand_share: float = 0.85) -> Tuple[np.ndarray, List[Label]]:
+    """Any photo as background, a tool, and a hand cut out of another photo."""
+    assert _assets is not None
+    for _ in range(12):
+        frame = _background(size, rng)
+        px_per_cm = math.exp(rng.uniform(math.log(4.5), math.log(20.0))) * min(size) / 480
+        target = (rng.uniform(0.2, 0.8) * size[0], rng.uniform(0.2, 0.8) * size[1])
+        cut = _pick_cutout(rng)
+        hand = _load_hand(rng.choice(_assets.hands)) if _assets.hands and rng.random() < hand_share else None
+        if hand is None:
+            angle = rng.gauss(0, 0.5) if rng.random() < 0.5 else rng.uniform(-math.pi, math.pi)
+            label, _ = _draw_tool(frame, cut, rng, px_per_cm, target, angle, False)
+            if label is None:
+                continue
+            return frame, [label]
 
-        lines = [_box_to_yolo_line(cls_id, box) for cls_id, box in annots]
-        lbl_content = "\n".join(lines) + "\n"
-        (raw_lbl_dir / f"{img_path.stem}.txt").write_text(lbl_content, encoding="utf-8")
+        turn, scale = rng.gauss(0, 0.6), px_per_cm * KNUCKLES_CM / float(np.linalg.norm(hand.knuckles))
+        c, s = math.cos(turn) * scale, math.sin(turn) * scale
+        flip = -1.0 if rng.random() < 0.5 else 1.0
+        rot = np.array([[c * flip, -s], [s * flip, c]])
+        m = np.hstack([rot, (np.array(target) - rot @ hand.center)[:, None]])
+        knuckles = rot @ hand.knuckles
+        label, alpha = _draw_tool(frame, cut, rng, px_per_cm, target, _tool_angle(cut, knuckles, rng), True)
+        mask = cv2.warpAffine(hand.mask, m, size, flags=cv2.INTER_LINEAR)
+        if label is None or not _visible_after(label, alpha, mask):
+            continue
+        skin = _photo_noise(cv2.warpAffine(hand.image, m, size, flags=cv2.INTER_LINEAR), rng, 0.8)
+        _paste(frame, skin, cv2.GaussianBlur(mask, (3, 3), 0))
+        return frame, [label]
+    return _background(size, rng), []
 
-        dst_img = synth_dir / "images" / split / f"real_{img_path.name}"
-        dst_lbl = synth_dir / "labels" / split / f"real_{img_path.stem}.txt"
-        shutil.copy2(img_path, dst_img)
-        dst_lbl.write_text(lbl_content, encoding="utf-8")
-        if split == "train":
-            copied_train += 1
+
+def _scene_photo(size: Tuple[int, int], rng: random.Random) -> Tuple[np.ndarray, List[Label]]:
+    """A labelled workshop photo, randomly cropped and mirrored."""
+    assert _assets is not None
+    path, label_path = rng.choice(_assets.photos)
+    img = read_image(path)
+    h, w = img.shape[:2]
+    m = _cover(img, size, rng, 0.55)
+    if rng.random() < 0.35:  # whole photo on a plain border
+        s = min(size[0] / w, size[1] / h)
+        m = np.array([[s, 0, (size[0] - w * s) / 2], [0, s, (size[1] - h * s) / 2]])
+    scale = abs(m[0, 0])
+    if scale < 0.6:
+        img = cv2.GaussianBlur(img, (0, 0), 0.35 / scale)
+    frame = _photo_noise(
+        cv2.warpAffine(img, m, size, flags=cv2.INTER_LINEAR, borderValue=(114, 114, 114)), rng, 0.7
+    )
+    labels: List[Label] = []
+    for line in label_path.read_text(encoding="utf-8").splitlines():
+        cls, xc, yc, bw, bh = (float(v) for v in line.split())
+        xs = sorted(m[0, 0] * (xc + d * bw / 2) * w + m[0, 2] for d in (-1, 1))
+        ys = sorted(m[1, 1] * (yc + d * bh / 2) * h + m[1, 2] for d in (-1, 1))
+        x0, x1 = max(0.0, xs[0]), min(float(size[0]), xs[1])
+        y0, y1 = max(0.0, ys[0]), min(float(size[1]), ys[1])
+        if x1 - x0 < 10 or y1 - y0 < 10 or (x1 - x0) * (y1 - y0) < 0.35 * (xs[1] - xs[0]) * (ys[1] - ys[0]):
+            continue
+        labels.append((int(cls), x0, y0, x1, y1))
+    return frame, labels
+
+
+def _camera_effects(img: np.ndarray, rng: random.Random) -> np.ndarray:
+    """What a webcam does to a frame: motion blur, low resolution, noise."""
+    h, w = img.shape[:2]
+    if rng.random() < 0.18:
+        k = rng.choice((5, 7, 9))
+        kernel = np.zeros((k, k), np.float32)
+        a = rng.uniform(0, math.pi)
+        c = k // 2
+        cv2.line(kernel, (round(c - c * math.cos(a)), round(c - c * math.sin(a))), (round(c + c * math.cos(a)), round(c + c * math.sin(a))), 1.0)
+        img = cv2.filter2D(img, -1, kernel / max(1.0, kernel.sum()))
+    if rng.random() < 0.25:
+        s = rng.uniform(0.45, 0.85)
+        img = cv2.resize(cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA), (w, h), interpolation=cv2.INTER_LINEAR)
+    if rng.random() < 0.3:
+        noise = np.random.default_rng(rng.randrange(2**31)).normal(0, rng.uniform(2, 9), img.shape[:2]).astype(np.int16)
+        img = np.clip(img.astype(np.int16) + noise[..., None], 0, 255).astype(np.uint8)
+    return img
+
+
+def make_scene(seed: int) -> Tuple[np.ndarray, List[Label]]:
+    assert _assets is not None
+    rng = random.Random(seed)
+    size = rng.choice(FRAME_SIZES)
+    kind = rng.random()
+    if kind < 0.07:  # nothing to find: people, rooms and empty hands
+        if _assets.hands and rng.random() < 0.6:
+            frame, labels = _scene_selfie(size, rng, with_tool=False)
         else:
-            copied_val += 1
-    return copied_train, copied_val
+            frame, labels = _background(size, rng), []
+    elif kind < 0.22:
+        frame, labels = _scene_photo(size, rng)
+    elif kind < 0.52 and _assets.hands:
+        frame, labels = _scene_selfie(size, rng)
+    else:
+        frame, labels = _scene_room(size, rng)
+    return _camera_effects(frame, rng), labels
 
 
-def validate_labels(labels_dir: Path) -> Tuple[int, int]:
-    """Verify every label file has valid normalized YOLO coordinates."""
-    file_count = 0
-    box_count = 0
-    for txt in labels_dir.rglob("*.txt"):
-        file_count += 1
-        for line in txt.read_text(encoding="utf-8").splitlines():
-            parts = line.strip().split()
-            if not parts:
-                continue
-            assert len(parts) == 5, f"Invalid label line in {txt}: {line}"
-            cls_id = int(parts[0])
-            xc, yc, w, h = (float(v) for v in parts[1:])
-            assert 0 <= cls_id < len(CLASS_NAMES), f"Bad class id {cls_id} in {txt}"
-            for name, val in (("xc", xc), ("yc", yc), ("w", w), ("h", h)):
-                assert 0.0 <= val <= 1.0, f"Out-of-bounds {name}={val} in {txt}"
-            assert w > 0.0 and h > 0.0, f"Zero-area box in {txt}"
-            box_count += 1
-    return file_count, box_count
+CLOSE_UP_SIZE = 248  # a little more than the model needs, so that training can shift and zoom
 
 
-def main() -> int:
-    rng = random.Random(2026)
-    np_rng = np.random.default_rng(2026)
+def make_close_ups(seed: int) -> List[Tuple[np.ndarray, str]]:
+    """Close-ups of the tools in one random scene, and sometimes of a spot without any tool."""
+    assert _assets is not None
+    rng = random.Random(seed)
+    size = rng.choice(((640, 480), (640, 360), (640, 480), (480, 640), (960, 720)))
+    kind = rng.random()
+    labels: List[Label] = []
+    if kind < 0.10 and _assets.hands:
+        frame, labels = _scene_selfie(size, rng, with_tool=False)
+    elif kind < 0.25 and _assets.photos:
+        frame, labels = _scene_photo(size, rng)
+    elif kind < 0.50 and _assets.hands:
+        frame, labels = _scene_selfie(size, rng)
+    else:
+        frame, labels = _scene_room(size, rng)
+    frame = _camera_effects(frame, rng)
+    if len(labels) > 4:
+        labels = rng.sample(labels, 4)
 
-    # Clean output directory
-    if SYNTH_DIR.exists():
-        shutil.rmtree(SYNTH_DIR)
-    for split in ("train", "val"):
-        (SYNTH_DIR / "images" / split).mkdir(parents=True, exist_ok=True)
-        (SYNTH_DIR / "labels" / split).mkdir(parents=True, exist_ok=True)
+    out = []
+    for cls, x0, y0, x1, y1 in labels:
+        # The box of the first model is never exact: move and resize it a little
+        longer = max(x1 - x0, y1 - y0)
+        center = ((x0 + x1) / 2 + rng.gauss(0, 0.05) * longer, (y0 + y1) / 2 + rng.gauss(0, 0.05) * longer)
+        side = 1.15 * longer * math.exp(rng.uniform(-0.14, 0.26))
+        out.append((crop_square(frame, center, side, CLOSE_UP_SIZE), CLASS_NAMES[cls]))
+    if not labels or rng.random() < 0.07:
+        for _ in range(8):
+            side = math.exp(rng.uniform(math.log(60), math.log(min(size) * 0.9)))
+            cx, cy = rng.uniform(0.1, 0.9) * size[0], rng.uniform(0.1, 0.9) * size[1]
+            spot = (cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2)
+            if all(_shared(spot, label[1:]) < 0.06 * side * side for label in labels):
+                out.append((crop_square(frame, (cx, cy), side * 1.1, CLOSE_UP_SIZE), NONE_CLASS))
+                break
+    return out
 
-    print("[1/4] Real MTA photos -> RGBA cutouts...")
-    cutouts, pegboard_patch, bench_patch = extract_tool_cutouts()
-    for cid, items in cutouts.items():
-        print(f"   class {cid} ({CLASS_NAMES[cid]}): {len(items)} cutout(s)")
 
-    print("[2/4] Writing real single-tool labels & copying into data/mta_yolo_synth...")
-    real_tr, real_va = write_real_labels_and_copy(SYNTH_DIR)
+def _shared(a: Sequence[float], b: Sequence[float]) -> float:
+    return max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
 
-    print("[3/4] Generating 240 train + 60 val domain-randomized composites (640x480)...")
-    for split, count in (("train", 240), ("val", 60)):
-        generated = 0
-        attempts = 0
-        while generated < count and attempts < count * 5:
-            attempts += 1
-            img, lines = compose_sample(cutouts, pegboard_patch, bench_patch, rng, np_rng)
-            if not lines:
-                continue
-            stem = f"synth_{split}_{generated:04d}"
-            cv2.imwrite(
-                str(SYNTH_DIR / "images" / split / f"{stem}.jpg"),
-                img,
-                [int(cv2.IMWRITE_JPEG_QUALITY), 90],
-            )
-            (SYNTH_DIR / "labels" / split / f"{stem}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-            generated += 1
 
-    print("[4/4] Validating YOLO labels & writing configs/mta_yolo_train.yaml...")
-    lbl_files, box_count = validate_labels(SYNTH_DIR / "labels")
-    raw_lbl_files, raw_box_count = validate_labels(RAW_DIR / "labels")
+# --- Writing ----------------------------------------------------------------
 
-    yaml_cfg = {
-        "path": str(SYNTH_DIR.resolve()),
-        "train": "images/train",
-        "val": "images/val",
-        "nc": len(CLASS_NAMES),
-        "names": {idx: name for idx, name in enumerate(CLASS_NAMES)},
-    }
-    TRAIN_YAML.write_text(yaml.safe_dump(yaml_cfg, sort_keys=False, allow_unicode=True), encoding="utf-8")
 
-    train_imgs = len(list((SYNTH_DIR / "images" / "train").glob("*.jpg")))
-    val_imgs = len(list((SYNTH_DIR / "images" / "val").glob("*.jpg")))
-    print(f"[OK] Real labeled photos: {raw_lbl_files} files ({raw_box_count} boxes) -> train={real_tr}, val={real_va}")
-    print(f"[OK] Total training set : train={train_imgs}, val={val_imgs}, label_files={lbl_files}, boxes={box_count}")
-    print(f"[OK] YAML config saved  : {TRAIN_YAML}")
-    return 0
+def _yolo_lines(labels: List[Label], w: int, h: int) -> str:
+    rows = []
+    for cls, x0, y0, x1, y1 in labels:
+        rows.append(f"{cls} {(x0 + x1) / 2 / w:.6f} {(y0 + y1) / 2 / h:.6f} {(x1 - x0) / w:.6f} {(y1 - y0) / h:.6f}")
+    return "\n".join(rows) + ("\n" if rows else "")
+
+
+def _init_worker(assets: Assets) -> None:
+    global _assets
+    _assets = assets
+    cv2.setNumThreads(1)
+
+
+def _write_scene(job: Tuple[int, str, Path]) -> int:
+    seed, split, out_dir = job
+    frame, labels = make_scene(seed)
+    h, w = frame.shape[:2]
+    name = f"s{seed:07d}"
+    quality = 70 + seed % 25
+    ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        raise RuntimeError(f"Görüntü kodlanamadı: {name}")
+    (out_dir / "images" / split / f"{name}.jpg").write_bytes(buf.tobytes())
+    (out_dir / "labels" / split / f"{name}.txt").write_text(_yolo_lines(labels, w, h), encoding="utf-8")
+    return len(labels)
+
+
+def _write_close_ups(job: Tuple[int, str, Path]) -> int:
+    seed, split, out_dir = job
+    crops = make_close_ups(seed)
+    for i, (crop, name) in enumerate(crops):
+        ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if not ok:
+            raise RuntimeError(f"Görüntü kodlanamadı: {seed}")
+        (out_dir / "crops" / split / name / f"c{seed:07d}_{i}.jpg").write_bytes(buf.tobytes())
+    return len(crops)
+
+
+def build(
+    count: int, val_count: int, backgrounds: Optional[Path], hands: Optional[Path], out_dir: Path = SYNTH_DIR,
+    exclude: Sequence[str] = (), seed: int = 0, workers: int = 4, crop_scenes: int = 0,
+) -> int:
+    """Write `count` training and `val_count` validation frames and the close-ups of `crop_scenes` more scenes.
+
+    Returns the number of labelled tools in the frames.
+    """
+    assets = collect_assets(backgrounds, hands, exclude)
+    empty = [c for c, found in zip(CLASS_NAMES, assets.cutouts) if not found]
+    if len(empty) == len(CLASS_NAMES):
+        raise SystemExit(f"[HATA] Kesilmiş alet görüntüsü yok: {CUTOUT_DIR}")
+    if empty:
+        print(f"[UYARI] Kesilmiş görüntüsü olmayan sınıflar: {', '.join(empty)}")
+    if not assets.hands or not assets.backgrounds:
+        print("[UYARI] --hands ve --backgrounds verilmezse model elde tutulan aletlerde zayıf kalır.")
+
+    jobs, crop_jobs = [], []
+    for split, n, first in (("train", count, seed * 1_000_000), ("val", val_count, seed * 1_000_000 + 900_000)):
+        for kind in ("images", "labels"):
+            folder = out_dir / kind / split
+            shutil.rmtree(folder, ignore_errors=True)
+            folder.mkdir(parents=True)
+        jobs += [(first + i, split, out_dir) for i in range(n)]
+        shutil.rmtree(out_dir / "crops" / split, ignore_errors=True)
+        for name in (*CLASS_NAMES, NONE_CLASS):
+            (out_dir / "crops" / split / name).mkdir(parents=True)
+        crop_jobs += [(first + 500_000 + i, split, out_dir) for i in range(crop_scenes * n // max(1, count))]
+    with ProcessPoolExecutor(workers, initializer=_init_worker, initargs=(assets,)) as pool:
+        total = sum(pool.map(_write_scene, jobs, chunksize=32))
+        close_ups = sum(pool.map(_write_close_ups, crop_jobs, chunksize=32))
+    print(f"[OK] {count} eğitim + {val_count} doğrulama görüntüsü, {total} etiket, {close_ups} yakın plan: {out_dir}")
+    return total
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="YOLO eğitim setini hazırla")
+    ap.add_argument("--count", type=int, default=10000, help="Üretilecek eğitim görüntüsü sayısı")
+    ap.add_argument("--val-count", type=int, default=400)
+    ap.add_argument("--crop-scenes", type=int, default=24000, help="Yakın plan üretilecek sahne sayısı")
+    ap.add_argument("--backgrounds", type=Path, default=PHOTOS_DIR / "backgrounds", help="İnsan ve oda fotoğrafları klasörü")
+    ap.add_argument("--hands", type=Path, default=PHOTOS_DIR / "hands", help="Kapalı el fotoğrafları, maskeleri ve anahtar noktaları")
+    ap.add_argument("--exclude", nargs="*", default=[], help="Test için ayrılan fotoğrafların adları (başlangıcı yeterli)")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--workers", type=int, default=4)
+    args = ap.parse_args()
+    for folder in (args.backgrounds, args.hands):
+        if not folder.is_dir():
+            raise SystemExit(f"[HATA] Klasör bulunamadı: {folder}. Önce scripts/fetch_training_photos.py çalıştırın.")
+    build(args.count, args.val_count, args.backgrounds, args.hands, exclude=args.exclude, seed=args.seed, workers=args.workers, crop_scenes=args.crop_scenes)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

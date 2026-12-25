@@ -1,4 +1,4 @@
-"""Dark-industrial Tkinter desktop dashboard for Atölye CV Takip."""
+"""Desktop control panel (customtkinter) for Atölye CV Takip."""
 
 from __future__ import annotations
 
@@ -10,99 +10,127 @@ import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
-from typing import Dict, List, Optional, Tuple, Union
+from tkinter import filedialog, messagebox, ttk
+from typing import Callable, Dict, List, Optional, Union
 
+import customtkinter as ctk
 import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
+from src import theme
 from src.alignment import BoardAligner
 from src.calibrator import run_calibrator
 from src.camera import CameraStream
 from src.config import AppConfig, load_config, load_zones, save_config
-from src.detectors import BaseDetector, create_detector
+from src.detectors import BaseDetector, YOLODetector, create_detector
+from src.hand_panel import HandCard, pick_tool, tool_image
+from src.handheld import HAND_NOTE, HAND_SCAN_CONF, HandheldSession, HandView
 from src.logger import EventLogger
 from src.models import DetectionResult, EventType, ItemEvent, ItemState, TrackedItemStatus, ZoneSpec
+from src.palette import (
+    BAD,
+    BAD_BG,
+    BG,
+    EVENT_STYLE,
+    HOVER,
+    LINE,
+    MODE_LABELS,
+    MUTED,
+    OK,
+    OK_BG,
+    OUT_BG,
+    PANEL,
+    RAISED,
+    STATE_STYLE,
+    TEXT,
+    WARN,
+    format_duration,
+)
+from src.paths import (
+    CUSTOM_REFERENCE,
+    CUSTOM_ZONES,
+    DEMO_REFERENCE,
+    DEMO_ZONES,
+    is_stream_url,
+    protect_demo_file,
+    read_image,
+    resolve_path,
+    resolve_source,
+    to_project_relative,
+    write_image,
+)
+from src.tool_catalog import CLASS_NAMES, display_name
 from src.tracker import InventoryTracker
 from src.visualizer import FrameVisualizer
 
-# Palette
-BG = "#0F172A"
-CARD = "#1E293B"
-SURFACE = "#162032"
-BORDER = "#334155"
-TEXT = "#F8FAFC"
-MUTED = "#94A3B8"
-EMERALD = "#10B981"
-EMERALD_BG = "#064E3B"
-AMBER = "#F59E0B"
-AMBER_BG = "#451A03"
-RED = "#EF4444"
-RED_BG = "#450A0A"
-SKY = "#38BDF8"
-SKY_BG = "#0C4A6E"
+HAND_CARD_HEIGHT = 148
+STALL_SEC = 3.0  # live source is reported as disconnected after this long without a frame
+NO_SIGNAL_SEC = 6.0  # no first frame for this long: tell the user what to check
+EVENTS_MIN_HEIGHT = 170
+PHOTO_TYPES = "*.jpg *.jpeg *.png *.bmp *.webp"
 
 
-def _read_image_unicode(path: Union[str, Path]) -> Optional[np.ndarray]:
-    """Read an image file reliably on Windows even with non-ASCII paths."""
-    p = Path(path)
-    if not p.is_file():
-        return None
-    data = np.frombuffer(p.read_bytes(), dtype=np.uint8)
-    return cv2.imdecode(data, cv2.IMREAD_COLOR)
-
-
-def _write_image_unicode(path: Union[str, Path], img_bgr: np.ndarray) -> bool:
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    ok, buf = cv2.imencode(p.suffix or ".png", img_bgr)
-    if not ok:
-        return False
-    p.write_bytes(buf.tobytes())
-    return True
-
-
-def _format_duration_tr(seconds: float) -> str:
-    sec = max(0, int(round(seconds)))
-    if sec < 60:
-        return f"{sec} sn"
-    mins, rem = divmod(sec, 60)
-    if mins < 60:
-        return f"{mins} dk {rem:02d} sn"
-    hrs, mins = divmod(mins, 60)
-    return f"{hrs} sa {mins:02d} dk"
-
-
-def _state_label_tr(state: ItemState) -> str:
-    return {
-        ItemState.PRESENT: "YERİNDE",
-        ItemState.SUSPECT_MISSING: "ŞÜPHELİ",
-        ItemState.SUSPECT_RETURNED: "DÖNÜŞTE",
-        ItemState.MISSING: "EKSİK",
-        ItemState.OCCLUDED: "EL/ENGEL",
-    }.get(state, str(state.value))
-
-
-def _event_label_tr(event_type: EventType) -> str:
-    return {
-        EventType.TAKEN: "ALINDI",
-        EventType.RETURNED: "GERİ KONDU",
-        EventType.CHECK_MISSING: "KONTROL EKSİK",
-    }.get(event_type, str(event_type.value))
+def _source_kind(source: Union[str, int]) -> str:
+    if isinstance(source, int) or str(source).isdigit():
+        return "webcam"
+    return "stream" if is_stream_url(source) else "file"
 
 
 def _source_display(source: Union[str, int]) -> str:
-    if isinstance(source, int) or (isinstance(source, str) and source.isdigit()):
-        return f"Webcam #{source}"
+    kind = _source_kind(source)
+    if kind == "webcam":
+        return f"Webcam {source}"
     s = str(source)
-    if s.startswith(("http://", "https://", "rtsp://")):
-        return s if len(s) <= 42 else s[:39] + "..."
+    if kind == "stream":
+        # Never show credentials embedded in rtsp://user:pass@host
+        scheme, _, rest = s.partition("://")
+        host, slash, path = rest.partition("/")
+        s = f"{scheme}://{host.rpartition('@')[2]}{slash}{path}"
+        return s if len(s) <= 46 else s[:43] + "..."
     return Path(s).name
 
 
+class _ToolRow(ctk.CTkFrame):
+    """One tool in the inventory list; widgets are only touched when their value changes."""
+
+    def __init__(self, parent: ctk.CTkBaseClass, name: str, picture: Optional[ctk.CTkImage] = None) -> None:
+        super().__init__(parent, fg_color="transparent", corner_radius=8)
+        self.grid_columnconfigure(1, weight=1)
+        self._cache: tuple = ()
+        self.dot = ctk.CTkFrame(self, width=10, height=10, corner_radius=5, fg_color=LINE)
+        if picture is None:
+            self.dot.grid(row=0, column=0, rowspan=2, padx=(12, 12))
+        else:
+            ctk.CTkLabel(self, text="", image=picture).grid(row=0, column=0, rowspan=2, padx=(8, 10), pady=4)
+            self.dot.grid(row=0, column=3, rowspan=2, padx=(0, 12))
+        theme.label(self, name, 13, bold=True).grid(row=0, column=1, sticky="w", pady=(8, 0))
+        self.state = theme.label(self, "", 12, color=MUTED)
+        self.state.grid(row=1, column=1, sticky="w", pady=(0, 8))
+        self.score = theme.label(self, "", 12, color=MUTED, anchor="e")
+        self.score.grid(row=0, column=2, rowspan=2, padx=(8, 12))
+        self.bar = ctk.CTkProgressBar(self, height=3, width=64, corner_radius=2, fg_color=LINE, progress_color=WARN)
+
+    def show(self, dot: str, text: str, text_color: str, score: str, bg: str, progress: Optional[float]) -> None:
+        new = (dot, text, text_color, score, bg, progress)
+        if new == self._cache:
+            return
+        self._cache = new
+        self.configure(fg_color=bg)
+        self.dot.configure(fg_color=dot)
+        self.state.configure(text=text, text_color=text_color)
+        self.score.configure(text=score)
+        if progress is None:
+            self.bar.grid_remove()
+            self.score.grid()
+        else:
+            self.score.grid_remove()
+            self.bar.grid(row=0, column=2, rowspan=2, padx=(8, 12))
+            self.bar.set(progress)
+
+
 class AtolyeTakipApp:
-    """Main Tkinter desktop dashboard controlling the vision pipeline."""
+    """Main window: owns the vision pipeline, its worker thread and all dialogs."""
 
     def __init__(
         self,
@@ -110,51 +138,65 @@ class AtolyeTakipApp:
         config_path: Optional[Union[str, Path]] = None,
         auto_start: bool = False,
     ) -> None:
-        self.config_path = Path(config_path) if config_path else None
+        # config_path is where the last used settings are written; None disables saving
+        self.config_path = resolve_path(config_path) if config_path else None
         self.config = config if config is not None else load_config(self.config_path)
 
-        self.root = tk.Tk()
-        self.root.title("Atölye CV Takip — Görsel Malzeme İzleme Paneli")
-        self.root.configure(bg=BG)
+        theme.setup()
+        self.root = ctk.CTk(fg_color=BG)
+        self.root.title("Atölye CV Takip")
         self.root.geometry("1380x820")
         self.root.minsize(1100, 680)
 
-        # Shared state protected by lock
+        # Shared with the worker thread, guarded by _lock
         self._lock = threading.Lock()
-        self._stop_event = threading.Event()
-        self._worker_thread: Optional[threading.Thread] = None
-        self._running = False
-        self._stream: Optional[CameraStream] = None
-
         self._latest_frame_bgr: Optional[np.ndarray] = None
         self._latest_raw_bgr: Optional[np.ndarray] = None
         self._latest_statuses: Dict[str, TrackedItemStatus] = {}
         self._latest_detections: Dict[str, DetectionResult] = {}
-        self._latest_fps: float = 0.0
-        self._latest_aligned: bool = False
-        self._latest_align_method: str = "-"
-        self._latest_error: Optional[str] = None
+        self._latest_fps = 0.0
+        self._latest_align = "-"
         self._recent_events: List[ItemEvent] = []
-        self._stream_finished: bool = False
+        self._error: Optional[str] = None
+        self._stream_finished = False
+        self._frame_seq = 0
+        self._last_frame_wall = 0.0
+        self._measured_at: Optional[datetime] = None  # None until a live frame has been analysed
 
-        # Core pipeline components
+        self._stop_event = threading.Event()
+        self._worker_thread: Optional[threading.Thread] = None
+        self._running = False
+        self._state_note: Optional[tuple] = None
+
         self.zones: List[ZoneSpec] = []
         self.ref_bgr: Optional[np.ndarray] = None
         self.aligner = BoardAligner(use_aruco=self.config.use_aruco, use_orb_fallback=True)
         self.detector: Optional[BaseDetector] = None
         self.tracker: Optional[InventoryTracker] = None
-        self.visualizer = FrameVisualizer()
+        self.visualizer = FrameVisualizer(show_scores=False, show_hud=False)
         self.logger = EventLogger(log_dir=self.config.log_dir)
 
+        # "Elimdeki alet" mode
+        self._hand: Optional[HandheldSession] = None
+        self._hand_view: Optional[HandView] = None
+        self._hand_last: Optional[ItemEvent] = None
+        self._hand_loading = False
+        self._waiting_since = 0.0  # when the current source was opened
+        self._hand_clock = (0.0, time.perf_counter())  # (session time, wall time) of the last update
+
         self._photo: Optional[ImageTk.PhotoImage] = None
-        self._last_event_count_key = ""
+        self._drawn: tuple = ()
+        self._events_key = ""
+        self._rows: Dict[str, _ToolRow] = {}
+        self._row_order: List[str] = []
+        self._strip_key: tuple = ()
         self._after_id: Optional[str] = None
 
-        self._configure_styles()
+        theme.style_tables(self.root)
         self._build_ui()
         self._load_pipeline_assets()
         self._load_initial_events()
-        self._render_initial_preview()
+        self._render_idle_preview()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._ui_tick()
@@ -162,336 +204,284 @@ class AtolyeTakipApp:
         if auto_start:
             self.root.after(250, self.start_monitoring)
 
-    def _configure_styles(self) -> None:
-        style = ttk.Style(self.root)
-        style.theme_use("clam")
-        style.configure(
-            "Dark.Treeview",
-            background=SURFACE,
-            foreground=TEXT,
-            fieldbackground=SURFACE,
-            borderwidth=0,
-            rowheight=26,
-            font=("Segoe UI", 9),
-        )
-        style.configure(
-            "Dark.Treeview.Heading",
-            background=BORDER,
-            foreground=TEXT,
-            font=("Segoe UI", 9, "bold"),
-            relief="flat",
-            padding=(6, 5),
-        )
-        style.map(
-            "Dark.Treeview.Heading",
-            background=[("active", "#475569")],
-        )
-        style.map(
-            "Dark.Treeview",
-            background=[("selected", "#1E3A5F")],
-            foreground=[("selected", TEXT)],
-        )
-        style.configure(
-            "Vertical.TScrollbar",
-            background=CARD,
-            troughcolor=BG,
-            bordercolor=BORDER,
-            arrowcolor=MUTED,
-        )
+    @property
+    def _hand_mode(self) -> bool:
+        return self.config.detector_mode == "hand"
 
-    def _make_btn(
-        self,
-        parent: tk.Misc,
-        text: str,
-        command,
-        bg: str = BORDER,
-        fg: str = TEXT,
-        active_bg: Optional[str] = None,
-        padx: int = 11,
-        pady: int = 6,
-    ) -> tk.Button:
-        return tk.Button(
-            parent,
-            text=text,
-            command=command,
-            bg=bg,
-            fg=fg,
-            activebackground=active_bg or bg,
-            activeforeground=fg,
-            relief="flat",
-            bd=0,
-            padx=padx,
-            pady=pady,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-        )
+    # --- Layout --------------------------------------------------------------
 
     def _build_ui(self) -> None:
-        # 1. Header bar
-        header = tk.Frame(self.root, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        header.pack(fill="x", padx=12, pady=(10, 8))
+        self.root.grid_columnconfigure(1, weight=1)
+        self.root.grid_rowconfigure(0, weight=1)
+        self._build_sidebar()
 
-        left_hdr = tk.Frame(header, bg=CARD)
-        left_hdr.pack(side="left", padx=14, pady=10)
+        main = ctk.CTkFrame(self.root, fg_color="transparent")
+        main.grid(row=0, column=1, sticky="nsew", padx=20, pady=(16, 20))
+        main.grid_columnconfigure(0, weight=1)
+        main.grid_rowconfigure(1, weight=1)
+        self._build_header(main)
+        self._build_center(main)
+        self._build_inventory(main)
 
-        title_row = tk.Frame(left_hdr, bg=CARD)
-        title_row.pack(anchor="w")
-        tk.Label(
-            title_row,
-            text="ATÖLYE CV TAKİP",
-            bg=CARD,
-            fg=TEXT,
-            font=("Segoe UI", 15, "bold"),
-        ).pack(side="left")
+    def _build_sidebar(self) -> None:
+        side = ctk.CTkFrame(self.root, width=236, corner_radius=0, fg_color=PANEL)
+        side.grid(row=0, column=0, sticky="ns")
+        side.grid_propagate(False)
+        side.pack_propagate(False)
 
-        self.status_pill = tk.Label(
-            title_row,
-            text="● HAZIR",
-            bg=SURFACE,
-            fg=MUTED,
-            font=("Segoe UI", 9, "bold"),
-            padx=10,
-            pady=2,
-            highlightthickness=1,
-            highlightbackground=BORDER,
+        ctk.CTkLabel(
+            side,
+            text="  Atölye CV Takip",
+            image=theme.icon("marker", TEXT, 26),
+            compound="left",
+            font=theme.font(16, True),
+            text_color=TEXT,
+        ).pack(anchor="w", padx=18, pady=(22, 18))
+
+        def section(title: str, parent: Optional[ctk.CTkFrame] = None) -> None:
+            theme.label(parent or side, title, 12, color=MUTED).pack(anchor="w", padx=20, pady=(16, 6))
+
+        def item(
+            text: str, icon: str, command: Callable[[], None], parent: Optional[ctk.CTkFrame] = None
+        ) -> ctk.CTkButton:
+            btn = theme.button(parent or side, text, command, "ghost", icon=icon, anchor="w")
+            btn.pack(fill="x", padx=12, pady=1)
+            return btn
+
+        section("Görüntü kaynağı")
+        self.source_btns = {
+            "file": item("Video dosyası", "film", self._choose_video),
+            "webcam": item("Webcam", "webcam", self._use_webcam),
+            "stream": item("Telefon / IP kamera", "phone", self._choose_ip_stream),
+        }
+
+        section("Algılama modu")
+        self.mode_menu = ctk.CTkOptionMenu(
+            side,
+            values=list(MODE_LABELS.values()),
+            command=self._on_mode_changed,
+            height=36,
+            corner_radius=8,
+            fg_color=RAISED,
+            button_color=RAISED,
+            button_hover_color=HOVER,
+            text_color=TEXT,
+            dropdown_fg_color=RAISED,
+            dropdown_hover_color=HOVER,
+            dropdown_text_color=TEXT,
+            font=theme.font(13),
+            dropdown_font=theme.font(13),
         )
-        self.status_pill.pack(side="left", padx=(12, 0))
+        self.mode_menu.pack(fill="x", padx=16)
 
-        tk.Label(
-            left_hdr,
-            text="Gerçek Zamanlı Görsel Malzeme ve El Aleti Takip Sistemi",
-            bg=CARD,
-            fg=MUTED,
-            font=("Segoe UI", 8),
-        ).pack(anchor="w", pady=(1, 0))
+        # Only the tools of the active mode are shown here
+        self.mode_tools = ctk.CTkFrame(side, fg_color="transparent")
+        self.mode_tools.pack(fill="x")
+        self.board_tools = ctk.CTkFrame(self.mode_tools, fg_color="transparent")
+        section("Pano ayarı", self.board_tools)
+        item("Referans al", "target", self._capture_reference, self.board_tools)
+        item("Bölgeleri düzenle", "zones", self._open_calibrator, self.board_tools)
+        self.hand_tools = ctk.CTkFrame(self.mode_tools, fg_color="transparent")
+        section("Elimdeki alet", self.hand_tools)
+        item("Elle kaydet", "plus", self._hand_pick, self.hand_tools)
+        item("Fotoğrafta dene", "photo", self._try_photo, self.hand_tools)
+        item("Arka planı yenile", "refresh", self._relearn_background, self.hand_tools)
 
-        # Toolbar buttons on right
-        toolbar = tk.Frame(header, bg=CARD)
-        toolbar.pack(side="right", padx=12, pady=10)
+        section("Kayıtlar")
+        item("Gün sonu özeti", "report", self._open_summary_modal)
+        item("Kayıt klasörünü aç", "folder", self._open_log_dir)
 
-        self._make_btn(toolbar, "Video Seç", self._choose_video, bg=SURFACE, active_bg="#334155").pack(side="left", padx=3)
-        self._make_btn(toolbar, "Webcam", self._use_webcam, bg=SURFACE, active_bg="#334155").pack(side="left", padx=3)
-        self._make_btn(toolbar, "IP / RTSP", self._choose_ip_stream, bg=SURFACE, active_bg="#334155").pack(side="left", padx=3)
+    def _build_header(self, main: ctk.CTkFrame) -> None:
+        header = ctk.CTkFrame(main, fg_color="transparent")
+        header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 16))
+        header.grid_columnconfigure(0, weight=1)
 
-        tk.Frame(toolbar, bg=BORDER, width=1, height=26).pack(side="left", padx=6)
+        self.title_lbl = theme.label(header, "", 20, bold=True)
+        self.title_lbl.grid(row=0, column=0, sticky="w")
+        self.status_lbl = theme.label(header, "", 13, color=MUTED)
+        self.status_lbl.grid(row=1, column=0, sticky="w")
 
-        self.mode_var = tk.StringVar(value=self.config.detector_mode)
-        mode_combo = ttk.Combobox(
-            toolbar,
-            textvariable=self.mode_var,
-            values=("yolo_free", "roi", "hybrid", "yolo"),
-            state="readonly",
-            width=10,
-            font=("Segoe UI", 9, "bold"),
+        theme.button(header, "Kontrol et", self._open_check_modal, "secondary", icon="check", width=124, height=40).grid(
+            row=0, column=1, rowspan=2, padx=(0, 10)
         )
-        mode_combo.pack(side="left", padx=3)
-        mode_combo.bind("<<ComboboxSelected>>", self._on_mode_changed)
-
-        tk.Frame(toolbar, bg=BORDER, width=1, height=26).pack(side="left", padx=6)
-
-        self.btn_toggle = self._make_btn(
-            toolbar, "Başlat", self.toggle_monitoring, bg=EMERALD, fg="#0F172A", active_bg="#059669", padx=14
+        self.btn_toggle = theme.button(
+            header, "Başlat", self.toggle_monitoring, "primary", icon="play", width=124, height=40
         )
-        self.btn_toggle.pack(side="left", padx=3)
-        self._make_btn(toolbar, "Referans Al", self._capture_reference, bg=SKY, fg="#0F172A", active_bg="#0284C7").pack(side="left", padx=3)
-        self._make_btn(toolbar, "Kalibrasyon", self._open_calibrator, bg=BORDER, active_bg="#475569").pack(side="left", padx=3)
-        self._make_btn(toolbar, "Kontrol Et", self._open_check_modal, bg=AMBER, fg="#0F172A", active_bg="#D97706").pack(side="left", padx=3)
-        self._make_btn(toolbar, "Gün Sonu Özeti", self._open_summary_modal, bg="#3B82F6", fg=TEXT, active_bg="#2563EB").pack(side="left", padx=3)
+        self.btn_toggle.grid(row=0, column=2, rowspan=2)
 
-        # 2. Main 2-column content area
-        main_frame = tk.Frame(self.root, bg=BG)
-        main_frame.pack(fill="both", expand=True, padx=12, pady=(0, 8))
-        main_frame.columnconfigure(0, weight=7)
-        main_frame.columnconfigure(1, weight=3, minsize=400)
-        main_frame.rowconfigure(0, weight=1)
+    def _build_center(self, main: ctk.CTkFrame) -> None:
+        center = ctk.CTkFrame(main, fg_color="transparent")
+        center.grid(row=1, column=0, sticky="nsew", padx=(0, 16))
+        center.grid_columnconfigure(0, weight=1)
+        center.grid_rowconfigure(2, weight=1)
+        center.grid_propagate(False)
+        self._center = center
 
-        # Left column: Live video canvas
-        video_card = tk.Frame(main_frame, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        video_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        video_card.rowconfigure(0, weight=1)
-        video_card.columnconfigure(0, weight=1)
-
-        self.video_canvas = tk.Canvas(video_card, bg="#080D1A", highlightthickness=0)
-        self.video_canvas.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
+        video = theme.panel(center)
+        video.grid(row=0, column=0, sticky="nsew")
+        video.grid_columnconfigure(0, weight=1)
+        video.grid_rowconfigure(0, weight=1)
+        self.video_canvas = tk.Canvas(video, bg=PANEL, highlightthickness=0, width=1, height=1)
+        self.video_canvas.grid(row=0, column=0, sticky="nsew", padx=8, pady=(8, 0))
         self.video_canvas.bind("<Configure>", lambda _e: self._redraw_canvas())
+        self.info_lbl = theme.label(video, "", 12, color=MUTED)
+        self.info_lbl.grid(row=1, column=0, sticky="ew", padx=14, pady=6)
+        center.bind("<Configure>", self._fit_video_height)
 
-        # Right column: KPIs + Missing table + Events log table
-        right_col = tk.Frame(main_frame, bg=BG)
-        right_col.grid(row=0, column=1, sticky="nsew")
-        right_col.columnconfigure(0, weight=1)
-        right_col.rowconfigure(1, weight=2)
-        right_col.rowconfigure(2, weight=3)
+        self.hand_card = HandCard(center, self._hand_choose, self._hand_undo, self._hand_correct, self._hand_pick)
 
-        # KPI cards row
-        kpi_row = tk.Frame(right_col, bg=BG)
-        kpi_row.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        kpi_row.columnconfigure((0, 1, 2), weight=1, uniform="kpi")
+        events = theme.panel(center)
+        events.grid(row=2, column=0, sticky="nsew", pady=(16, 0))
+        events.grid_columnconfigure(0, weight=1)
+        events.grid_rowconfigure(1, weight=1)
+        events.grid_propagate(False)
+        theme.label(events, "Son olaylar", 14, bold=True).grid(row=0, column=0, sticky="w", padx=16, pady=(12, 4))
 
-        self.kpi_total = self._build_kpi_card(kpi_row, 0, "TOPLAM", "0", SKY, "Tanımlı bölge")
-        self.kpi_present = self._build_kpi_card(kpi_row, 1, "YERİNDE", "0", EMERALD, "Aktif takip")
-        self.kpi_missing = self._build_kpi_card(kpi_row, 2, "EKSİK", "0", RED, "Geçişte: 0")
-
-        # Card 1: Instant Missing List
-        missing_card = tk.Frame(right_col, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        missing_card.grid(row=1, column=0, sticky="nsew", pady=(0, 8))
-
-        m_hdr = tk.Frame(missing_card, bg=CARD)
-        m_hdr.pack(fill="x", padx=12, pady=(10, 6))
-        tk.Label(
-            m_hdr, text="Anlık Eksik Listesi", bg=CARD, fg=TEXT, font=("Segoe UI", 10, "bold")
-        ).pack(side="left")
-        self.missing_badge = tk.Label(
-            m_hdr, text="0 Eksik", bg=EMERALD_BG, fg="#A7F3D0", font=("Segoe UI", 8, "bold"), padx=8, pady=2
-        )
-        self.missing_badge.pack(side="right")
-
-        m_body = tk.Frame(missing_card, bg=CARD)
-        m_body.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-        self.missing_tree = ttk.Treeview(
-            m_body,
-            columns=("item", "state", "duration", "conf"),
-            show="headings",
-            style="Dark.Treeview",
-        )
-        self.missing_tree.heading("item", text="Malzeme")
-        self.missing_tree.heading("state", text="Durum")
-        self.missing_tree.heading("duration", text="Eksik Süre")
-        self.missing_tree.heading("conf", text="Güven")
-        self.missing_tree.column("item", width=150, anchor="w")
-        self.missing_tree.column("state", width=88, anchor="center")
-        self.missing_tree.column("duration", width=82, anchor="center")
-        self.missing_tree.column("conf", width=56, anchor="center")
-        self.missing_tree.tag_configure("missing", foreground="#FCA5A5")
-        self.missing_tree.tag_configure("suspect", foreground="#FCD34D")
-        self.missing_tree.tag_configure("occluded", foreground="#7DD3FC")
-
-        m_scroll = ttk.Scrollbar(m_body, orient="vertical", command=self.missing_tree.yview)
-        self.missing_tree.configure(yscrollcommand=m_scroll.set)
-        self.missing_tree.pack(side="left", fill="both", expand=True)
-        m_scroll.pack(side="right", fill="y")
-
-        # Card 2: Live Event Log
-        event_card = tk.Frame(right_col, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        event_card.grid(row=2, column=0, sticky="nsew")
-
-        e_hdr = tk.Frame(event_card, bg=CARD)
-        e_hdr.pack(fill="x", padx=12, pady=(10, 6))
-        tk.Label(
-            e_hdr, text="Canlı Olay Kaydı", bg=CARD, fg=TEXT, font=("Segoe UI", 10, "bold")
-        ).pack(side="left")
-        self.event_count_lbl = tk.Label(
-            e_hdr, text="0 Olay", bg=SURFACE, fg=MUTED, font=("Segoe UI", 8, "bold"), padx=8, pady=2
-        )
-        self.event_count_lbl.pack(side="right")
-
-        e_body = tk.Frame(event_card, bg=CARD)
-        e_body.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.events_tree = ttk.Treeview(
-            e_body,
-            columns=("time", "item", "event", "duration"),
-            show="headings",
-            style="Dark.Treeview",
+            events, columns=("time", "item", "event", "duration"), show="tree", style="App.Treeview", selectmode="none"
         )
-        self.events_tree.heading("time", text="Saat")
-        self.events_tree.heading("item", text="Malzeme")
-        self.events_tree.heading("event", text="Olay")
-        self.events_tree.heading("duration", text="Süre")
-        self.events_tree.column("time", width=68, anchor="center")
-        self.events_tree.column("item", width=148, anchor="w")
-        self.events_tree.column("event", width=98, anchor="center")
-        self.events_tree.column("duration", width=68, anchor="center")
-        self.events_tree.tag_configure("ALINDI", foreground="#FCA5A5")
-        self.events_tree.tag_configure("GERI_KONDU", foreground="#6EE7B7")
-        self.events_tree.tag_configure("KONTROL_EKSIK", foreground="#FCD34D")
-
-        e_scroll = ttk.Scrollbar(e_body, orient="vertical", command=self.events_tree.yview)
-        self.events_tree.configure(yscrollcommand=e_scroll.set)
-        self.events_tree.pack(side="left", fill="both", expand=True)
-        e_scroll.pack(side="right", fill="y")
-
-        # 3. Bottom status bar
-        status_bar = tk.Frame(self.root, bg=CARD, height=32, highlightthickness=1, highlightbackground=BORDER)
-        status_bar.pack(fill="x", padx=12, pady=(0, 10))
-        status_bar.pack_propagate(False)
-
-        self.sb_fps = self._sb_label(status_bar, "FPS: 0.0")
-        self.sb_align = self._sb_label(status_bar, "Hizalama: -")
-        self.sb_mode = self._sb_label(status_bar, f"Dedektör: {self.config.detector_mode.upper()}")
-        self.sb_source = self._sb_label(status_bar, f"Kaynak: {_source_display(self.config.source)}")
-        today_csv = f"events_{datetime.now().strftime('%Y-%m-%d')}.csv"
-        self.sb_log = tk.Label(
-            status_bar,
-            text=f"Log: {Path(self.config.log_dir) / today_csv}",
-            bg=CARD,
-            fg=MUTED,
-            font=("Segoe UI", 8),
+        scale = theme.window_scale(self.root)
+        for col, width, stretch in (("time", 90, False), ("item", 140, True), ("event", 100, False), ("duration", 110, False)):
+            self.events_tree.column(col, width=int(width * scale), minwidth=60, stretch=stretch, anchor="w")
+        self.events_tree.column("#0", width=int(24 * scale), minwidth=20, stretch=False)
+        self._dots = {color: ImageTk.PhotoImage(theme.dot_image(color, int(9 * scale)), master=self.root)
+                      for color in (OK, WARN, BAD)}
+        self.events_tree.grid(row=1, column=0, sticky="nsew", padx=(12, 0), pady=(0, 10))
+        scroll = ctk.CTkScrollbar(
+            events, command=self.events_tree.yview, fg_color=PANEL, button_color=LINE, button_hover_color=HOVER
         )
-        self.sb_log.pack(side="right", padx=12)
-
-    def _build_kpi_card(
-        self, parent: tk.Frame, col: int, title: str, value: str, accent: str, subtitle: str
-    ) -> Tuple[tk.Label, tk.Label]:
-        pad_r = 6 if col < 2 else 0
-        card = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        card.grid(row=0, column=col, sticky="nsew", padx=(0, pad_r))
-        tk.Frame(card, bg=accent, height=3).pack(fill="x")
-        tk.Label(card, text=title, bg=CARD, fg=MUTED, font=("Segoe UI", 8, "bold")).pack(
-            anchor="w", padx=12, pady=(8, 0)
+        scroll.grid(row=1, column=1, sticky="ns", padx=(0, 4), pady=(0, 10))
+        self.events_tree.configure(yscrollcommand=scroll.set)
+        self.events_empty = theme.label(
+            events, "Henüz olay yok. Alınan ve geri konan aletler burada listelenir.", 13, color=MUTED
         )
-        val_lbl = tk.Label(card, text=value, bg=CARD, fg=TEXT, font=("Segoe UI", 24, "bold"))
-        val_lbl.pack(anchor="w", padx=12, pady=(0, 2))
-        sub_lbl = tk.Label(card, text=subtitle, bg=CARD, fg=MUTED, font=("Segoe UI", 8))
-        sub_lbl.pack(anchor="w", padx=12, pady=(0, 8))
-        return val_lbl, sub_lbl
 
-    def _sb_label(self, parent: tk.Frame, text: str) -> tk.Label:
-        lbl = tk.Label(parent, text=text, bg=CARD, fg=TEXT, font=("Segoe UI", 8, "bold"))
-        lbl.pack(side="left", padx=(12, 6))
-        tk.Frame(parent, bg=BORDER, width=1, height=16).pack(side="left", padx=4)
-        return lbl
+    def _build_inventory(self, main: ctk.CTkFrame) -> None:
+        inv = theme.panel(main, width=330)
+        inv.grid(row=1, column=1, sticky="ns")
+        inv.grid_propagate(False)
+        inv.grid_columnconfigure(0, weight=1)
+        inv.grid_rowconfigure(3, weight=1)
+
+        self.count_lbl = theme.label(inv, "", 34, bold=True)
+        self.count_lbl.grid(row=0, column=0, sticky="w", padx=18, pady=(14, 0))
+        self.count_sub = theme.label(inv, "", 13, color=MUTED)
+        self.count_sub.grid(row=1, column=0, sticky="w", padx=18)
+        # One segment per tool, coloured by its state: the board at a glance
+        self.strip = tk.Canvas(inv, bg=PANEL, highlightthickness=0, height=10)
+        self.strip.grid(row=2, column=0, sticky="ew", padx=18, pady=(12, 10))
+        self.strip.bind("<Configure>", lambda _e: self._draw_strip())
+
+        self.tool_list = ctk.CTkScrollableFrame(
+            inv, fg_color="transparent", scrollbar_button_color=LINE, scrollbar_button_hover_color=HOVER
+        )
+        self.tool_list.grid(row=3, column=0, sticky="nsew", padx=(8, 4), pady=(0, 10))
+        self.tool_list.grid_columnconfigure(0, weight=1)
+
+    def _fit_video_height(self, _event: Optional[tk.Event] = None) -> None:
+        """Give the video exactly the height its aspect ratio needs; events take the rest."""
+        w, h = self._center.winfo_width(), self._center.winfo_height()
+        if w < 50 or h < 50:
+            return
+        frame = self._latest_frame_bgr
+        aspect = frame.shape[0] / frame.shape[1] if frame is not None else 9 / 16
+        scale = theme.window_scale(self.root)
+        wanted = int((w - 16 * scale) * aspect + 42 * scale)
+        below = EVENTS_MIN_HEIGHT + (HAND_CARD_HEIGHT if self._hand_mode else 0)
+        tk.Frame.grid_rowconfigure(self._center, 0, minsize=max(120, min(wanted, h - int(below * scale))))
+
+    # --- Pipeline ------------------------------------------------------------
 
     def _load_pipeline_assets(self) -> None:
-        zones_path = Path(self.config.zones_path)
-        meta: Dict = {}
+        self._show_mode_widgets()
+        if self._hand_mode:
+            self._load_hand_assets()
+            return
+        self.zones, meta = [], {}
+        zones_path = resolve_path(self.config.zones_path)
         if zones_path.is_file():
             try:
                 self.zones, meta = load_zones(zones_path)
             except Exception as exc:
-                self.zones = []
-                messagebox.showwarning("Bölge Dosyası", f"Bölgeler yüklenemedi:\n{exc}", parent=self.root)
+                messagebox.showwarning("Bölge dosyası", f"Bölgeler yüklenemedi:\n{exc}", parent=self.root)
         else:
-            self.zones = []
+            messagebox.showwarning("Bölge dosyası", f"Bölge dosyası bulunamadı:\n{zones_path}", parent=self.root)
 
-        ref_path = Path(self.config.reference_path)
-        if not ref_path.is_file() and meta.get("reference_image"):
-            ref_path = Path(meta["reference_image"])
-        self.ref_bgr = _read_image_unicode(ref_path) if ref_path.is_file() else None
+        self.ref_bgr = read_image(resolve_path(self.config.reference_path))
+        if self.ref_bgr is None and meta.get("reference_image"):
+            self.ref_bgr = read_image(resolve_path(meta["reference_image"]))
 
-        use_aruco = bool(self.config.use_aruco and meta.get("aruco_enabled", True))
-        self.aligner = BoardAligner(use_aruco=use_aruco, use_orb_fallback=True)
+        self.aligner = BoardAligner(
+            use_aruco=bool(self.config.use_aruco and meta.get("aruco_enabled", True)), use_orb_fallback=True
+        )
         if self.ref_bgr is not None:
             self.aligner.set_reference(self.ref_bgr)
 
         mode = self.config.detector_mode
         try:
-            self.detector = create_detector(
-                mode=mode,
-                zones=self.zones,
-                ref_bgr=self.ref_bgr,
-                yolo_weights=self.config.yolo_weights,
-            )
+            self.detector = create_detector(mode, self.zones, self.ref_bgr, self.config.yolo_weights)
         except Exception as exc:
-            if mode != "roi":
-                messagebox.showwarning(
-                    "Dedektör Geri Dönüşü",
-                    f"'{mode}' modu başlatılamadı ({exc}). ROI moduna geçiliyor.",
-                    parent=self.root,
-                )
-                self.config.detector_mode = "roi"
-                self.detector = create_detector("roi", self.zones, ref_bgr=self.ref_bgr)
-            else:
-                self.detector = None
+            reason = (
+                'YOLO için ultralytics paketi gerekli:\npip install "ultralytics>=8.3.0"'
+                if isinstance(exc, ImportError)
+                else str(exc)
+            )
+            messagebox.showwarning(
+                "Mod başlatılamadı",
+                f"{MODE_LABELS.get(mode, mode)} açılamadı, ROI modu kullanılacak.\n\n{reason}",
+                parent=self.root,
+            )
+            self.config.detector_mode = "roi"
+            self.detector = create_detector("roi", self.zones, self.ref_bgr)
 
+        self._reset_tracker()
+        self.mode_menu.set(MODE_LABELS.get(self.config.detector_mode, self.config.detector_mode))
+        self._rebuild_rows()
+        self._show_source()
+
+    def _show_mode_widgets(self) -> None:
+        if self._hand_mode:
+            self.board_tools.pack_forget()
+            self.hand_tools.pack(fill="x")
+            self.hand_card.grid(row=1, column=0, sticky="ew", pady=(16, 0))
+        else:
+            self.hand_tools.pack_forget()
+            self.board_tools.pack(fill="x")
+            self.hand_card.grid_remove()
+        self.mode_menu.set(MODE_LABELS.get(self.config.detector_mode, self.config.detector_mode))
+
+    def _load_hand_assets(self) -> None:
+        """No board and no reference: the only state is which tools were taken out."""
+        self.zones, self.ref_bgr, self.tracker, self.detector = [], None, None, None
+        self._hand_last = None
+        self._hand = HandheldSession(self.logger.get_items_out(HAND_NOTE))
+        with self._lock:
+            self._latest_statuses = self._hand_statuses()
+            self._latest_detections = {}
+            self._latest_frame_bgr = self._latest_raw_bgr = None
+            self._frame_seq += 1
+            self._measured_at = datetime.now()
+        self._rebuild_rows()
+        self._show_source()
+
+    def _hand_statuses(self) -> Dict[str, TrackedItemStatus]:
+        """The tool list in the same form the board modes use, so reports and checks work for both."""
+        out = self._hand.out_since if self._hand is not None else {}
+        return {
+            cls: TrackedItemStatus(
+                item_id=cls,
+                name=display_name(cls),
+                bbox=(0, 0, 1, 1),
+                state=ItemState.MISSING if cls in out else ItemState.PRESENT,
+                confidence=1.0,
+                missing_since=out.get(cls),
+            )
+            for cls in CLASS_NAMES
+        }
+
+    def _reset_tracker(self) -> None:
+        if self._hand_mode:
+            return
         self.tracker = InventoryTracker(
             zones=self.zones,
             missing_confirm_sec=self.config.missing_confirm_sec,
@@ -499,36 +489,25 @@ class AtolyeTakipApp:
         )
         with self._lock:
             self._latest_statuses = self.tracker.get_all_statuses()
-        self.sb_mode.configure(text=f"Dedektör: {self.config.detector_mode.upper()}")
-        if hasattr(self, "mode_var"):
-            self.mode_var.set(self.config.detector_mode)
-        self.sb_source.configure(text=f"Kaynak: {_source_display(self.config.source)}")
+            self._latest_detections = {}
+            self._measured_at = None
 
     def _load_initial_events(self) -> None:
         try:
-            events = self.logger.get_recent_events(limit=60)
-            with self._lock:
-                self._recent_events = list(events)
-        except Exception:
-            pass
+            self._recent_events = self.logger.get_recent_events(limit=60)
+        except Exception as exc:
+            self._error = f"Geçmiş olaylar okunamadı: {exc}"
 
-    def _render_initial_preview(self) -> None:
-        if self.ref_bgr is not None:
-            with self._lock:
-                statuses = dict(self._latest_statuses)
-                self._latest_raw_bgr = self.ref_bgr.copy()
-                self._latest_frame_bgr = self.visualizer.render(
-                    self.ref_bgr,
-                    statuses=statuses,
-                    fps=0.0,
-                    source_label="Referans Görüntü",
-                    aligned=bool(self.config.use_aruco),
-                    align_method="ArUco" if self.config.use_aruco else "Ham",
-                )
-            self._redraw_canvas()
-
-    def _set_status_pill(self, text: str, fg: str, bg: str, border: str) -> None:
-        self.status_pill.configure(text=text, fg=fg, bg=bg, highlightbackground=border)
+    def _render_idle_preview(self) -> None:
+        if self.ref_bgr is None:
+            return
+        frame = self.visualizer.render(self.ref_bgr, statuses=dict(self._latest_statuses), idle=True)
+        with self._lock:
+            self._latest_raw_bgr = None
+            self._latest_frame_bgr = frame
+            self._frame_seq += 1
+        self._fit_video_height()
+        self._redraw_canvas()
 
     def toggle_monitoring(self) -> None:
         if self._running:
@@ -536,667 +515,831 @@ class AtolyeTakipApp:
         else:
             self.start_monitoring()
 
-    def _on_mode_changed(self, _event=None) -> None:
-        new_mode = self.mode_var.get().strip().lower()
-        if not new_mode or new_mode == self.config.detector_mode:
-            return
-        was_running = self._running
-        if was_running:
-            self.stop_monitoring()
-        self.config.detector_mode = new_mode
-        self._load_pipeline_assets()
-        self._render_initial_preview()
-        if was_running:
-            self.start_monitoring()
-
     def start_monitoring(self) -> None:
         if self._running:
             return
-        is_free = self.config.detector_mode == "yolo_free"
-        if not self.zones and not is_free:
+        if not self.zones and self.config.detector_mode not in ("yolo_free", "hand"):
             messagebox.showwarning(
-                "Bölge Tanımlı Değil",
-                "İzlemeyi başlatmadan önce lütfen Kalibrasyon aracıyla bölgeleri tanımlayın.",
+                "Bölge tanımlı değil",
+                "İzlemeden önce soldaki 'Bölgeleri düzenle' ile aletlerin yerlerini çizin.",
                 parent=self.root,
             )
             return
+        source = resolve_source(self.config.source)
+        if _source_kind(source) == "file" and not Path(str(source)).is_file():
+            self._set_note("Video dosyası bulunamadı", BAD)
+            messagebox.showerror("Kaynak bulunamadı", f"Video dosyası bulunamadı:\n{source}", parent=self.root)
+            return
 
-        # Reload tracker cleanly on fresh start
-        self.tracker = InventoryTracker(
-            zones=self.zones,
-            missing_confirm_sec=self.config.missing_confirm_sec,
-            return_confirm_sec=self.config.return_confirm_sec,
-        )
-        self._stop_event.clear()
-        self._stream_finished = False
+        self._reset_tracker()
+        self._stop_event = threading.Event()
+        with self._lock:
+            self._stream_finished = False
+            self._error = None
+            self._last_frame_wall = 0.0
+        self._state_note = None
+        self._waiting_since = time.monotonic()
         self._running = True
-        self.btn_toggle.configure(text="Durdur", bg=RED, fg=TEXT, activebackground="#DC2626")
-        self._set_status_pill("● İZLENİYOR", "#A7F3D0", EMERALD_BG, EMERALD)
-
-        self._worker_thread = threading.Thread(target=self._process_loop, daemon=True)
+        if self._hand_mode:
+            self._relearn_background()
+        self.btn_toggle.configure(text="Durdur", image=theme.icon("stop", "#FFB3B5"), fg_color=BAD_BG,
+                                  hover_color="#4C262A", text_color="#FFB3B5")
+        self._worker_thread = threading.Thread(target=self._process_loop, args=(source, self._stop_event), daemon=True)
         self._worker_thread.start()
 
-    def stop_monitoring(self) -> None:
-        if not self._running and self._worker_thread is None:
+    def stop_monitoring(self, note: str = "Durduruldu") -> None:
+        if self._worker_thread is None:
             return
         self._stop_event.set()
         self._running = False
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-            except Exception:
-                pass
-            self._stream = None
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            self._worker_thread.join(timeout=1.5)
+        self._worker_thread.join(timeout=1.5)
         self._worker_thread = None
-        self.btn_toggle.configure(text="Başlat", bg=EMERALD, fg="#0F172A", activebackground="#059669")
-        self._set_status_pill("● DURDURULDU", MUTED, SURFACE, BORDER)
+        self.btn_toggle.configure(text="Başlat", image=theme.icon("play", BG), fg_color=TEXT,
+                                  hover_color="#D5D9DC", text_color=BG)
+        self._set_note(note, MUTED)
 
-    def _process_loop(self) -> None:
-        source = self.config.source
+    def _process_loop(self, source: Union[str, int], stop: threading.Event) -> None:
         stream = CameraStream(
-            source=source,
-            target_fps=self.config.target_fps,
-            loop_video=self.config.loop_video,
-            realtime_file=True,
+            source=source, target_fps=self.config.target_fps, loop_video=self.config.loop_video, realtime_file=True
         )
-        self._stream = stream
         try:
-            stream.start()
+            if self._hand_mode:
+                self._read_hand_frames(stream, stop)
+            else:
+                stream.start()
+                self._read_frames(stream, stop)
         except Exception as exc:
             with self._lock:
-                self._latest_error = f"Kaynak açılamadı: {exc}"
-            self._running = False
-            return
+                self._error = f"İzleme durdu: {exc}"
+                self._stream_finished = not stop.is_set()
+        finally:
+            stream.stop()
 
-        src_label = _source_display(source)
+    def _read_frames(self, stream: CameraStream, stop: threading.Event) -> None:
+        free_mode = self.config.detector_mode == "yolo_free"
+        src_label = _source_display(self.config.source)
         prev_t = time.perf_counter()
         fps_ema = 0.0
         base_dt = datetime.now()
         last_ts = -1.0
 
-        while not self._stop_event.is_set():
+        while not stop.is_set():
             ok, frame_bgr, ts_sec = stream.read()
             if not ok or frame_bgr is None:
                 stats = stream.get_stats()
                 if stats.is_file and not self.config.loop_video and stats.frame_count > 0:
                     with self._lock:
                         self._stream_finished = True
-                    break
+                    return
                 time.sleep(0.02)
                 continue
 
-            # Skip duplicate frames when reading slow live sources
-            if abs(ts_sec - last_ts) < 1e-6 and fps_ema > 0:
+            if abs(ts_sec - last_ts) < 1e-6 and fps_ema > 0:  # same frame as last time
                 time.sleep(0.01)
                 continue
             last_ts = ts_sec
 
             t_now = time.perf_counter()
-            dt_wall = max(1e-3, t_now - prev_t)
+            inst_fps = min(120.0, 1.0 / max(1e-3, t_now - prev_t))
             prev_t = t_now
-            inst_fps = min(120.0, 1.0 / dt_wall)
-            fps_ema = inst_fps if fps_ema == 0.0 else (0.8 * fps_ema + 0.2 * inst_fps)
+            fps_ema = inst_fps if fps_ema == 0.0 else 0.8 * fps_ema + 0.2 * inst_fps
 
-            raw_copy = frame_bgr.copy()
-            aligned_frame = frame_bgr
-            was_aligned = False
-            align_method = "none"
-
-            if self.ref_bgr is not None and self.config.detector_mode != "yolo_free":
-                try:
-                    aligned_frame, was_aligned, align_method = self.aligner.align(frame_bgr)
-                except Exception:
-                    aligned_frame, was_aligned, align_method = frame_bgr, False, "error"
-            elif self.config.detector_mode == "yolo_free":
-                align_method = "free"
+            aligned_frame, was_aligned, method = frame_bgr, False, "none"
+            if self.ref_bgr is not None and not free_mode:
+                aligned_frame, was_aligned, method = self.aligner.align(frame_bgr)
 
             detections: Dict[str, DetectionResult] = {}
             raw_dets = None
             statuses: Dict[str, TrackedItemStatus] = {}
             events: List[ItemEvent] = []
+            error: Optional[str] = None
+            now_dt = datetime.now()
+            if stream.is_file:
+                now_dt = datetime.fromtimestamp(base_dt.timestamp() + max(0.0, float(ts_sec)))
 
             if self.detector is not None and self.tracker is not None:
                 try:
                     detections = self.detector.detect(aligned_frame)
                     raw_dets = getattr(self.detector, "last_raw_detections", None)
-                    stats = stream.get_stats()
-                    if stats.is_file:
-                        now_arg: Union[datetime, float] = datetime.fromtimestamp(
-                            base_dt.timestamp() + max(0.0, float(ts_sec))
-                        )
-                    else:
-                        now_arg = datetime.now()
-                    statuses, events = self.tracker.update(detections, now=now_arg)
+                    statuses, events = self.tracker.update(detections, now=now_dt)
                 except Exception as exc:
-                    with self._lock:
-                        self._latest_error = str(exc)
-
+                    error = f"Algılama hatası: {exc}"
             if events:
                 try:
                     self.logger.log_events(events)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    error = f"Olay kaydedilemedi: {exc}"
 
             rendered = self.visualizer.render(
                 aligned_frame,
                 statuses=statuses,
                 detections=detections,
-                fps=fps_ema,
                 source_label=src_label,
-                aligned=was_aligned,
-                align_method=align_method,
-                now=datetime.now(),
-                raw_detections=raw_dets,
+                now=now_dt,
+                raw_detections=raw_dets if free_mode else None,
             )
 
+            if stop.is_set():
+                return
             with self._lock:
-                self._latest_raw_bgr = raw_copy
+                self._latest_raw_bgr = frame_bgr
                 self._latest_frame_bgr = rendered
-                self._latest_statuses = dict(statuses)
-                self._latest_detections = dict(detections)
+                self._frame_seq += 1
+                self._last_frame_wall = time.monotonic()
+                if statuses:
+                    self._latest_statuses = dict(statuses)
+                    self._latest_detections = dict(detections)
+                    self._measured_at = now_dt
                 self._latest_fps = fps_ema
-                self._latest_aligned = was_aligned
-                self._latest_align_method = align_method
+                self._latest_align = ("ArUco" if "aruco" in method.lower() else "ORB") if was_aligned else "yok"
+                if error:
+                    self._error = error
                 if events:
-                    self._recent_events = list(reversed(events)) + self._recent_events
-                    self._recent_events = self._recent_events[:100]
+                    self._recent_events = (list(reversed(events)) + self._recent_events)[:100]
 
-            # Friendly pacing so we don't starve Tkinter UI thread
-            sleep_for = max(0.0, (1.0 / max(1.0, self.config.target_fps)) - (time.perf_counter() - t_now))
+            # Pace the loop so Tk stays responsive
+            sleep_for = 1.0 / max(1.0, self.config.target_fps) - (time.perf_counter() - t_now)
             if sleep_for > 0.002:
                 time.sleep(min(sleep_for, 0.05))
 
-        stream.stop()
-        self._stream = None
-        self._running = False
+    # --- "Elimdeki alet" -------------------------------------------------------
+
+    def _load_hand_detector(self) -> YOLODetector:
+        if not isinstance(self.detector, YOLODetector):
+            self._hand_loading = True
+            try:
+                detector = YOLODetector(weights_path=self.config.yolo_weights, free_placement=True)
+                detector.scan(np.zeros((360, 640, 3), np.uint8))  # the first run is slow, get it over with
+                self.detector = detector
+            except ImportError as exc:
+                raise RuntimeError("ultralytics kurulu değil. Çalıştırın: pip install -r requirements.txt") from exc
+            finally:
+                self._hand_loading = False
+        return self.detector
+
+    def _read_hand_frames(self, stream: CameraStream, stop: threading.Event) -> None:
+        """Show every camera frame; recognition runs beside it on the newest one."""
+        detector = self._load_hand_detector()
+        self._waiting_since = time.monotonic()
+        if stop.is_set():
+            return
+        stream.start()
+        newest: Dict[str, object] = {}
+        fresh = threading.Event()
+        recogniser = threading.Thread(target=self._recognise_loop, args=(detector, newest, fresh, stop), daemon=True)
+        recogniser.start()
+        mirror = _source_kind(self.config.source) == "webcam"  # people expect to see themselves mirrored
+        base_dt, last_ts, started = datetime.now(), -1.0, time.perf_counter()
+        try:
+            while not stop.is_set():
+                ok, frame, ts = stream.read()
+                if not ok or frame is None:
+                    stats = stream.get_stats()
+                    if stats.is_file and not self.config.loop_video and stats.frame_count > 0:
+                        with self._lock:
+                            self._stream_finished = True
+                        return
+                    time.sleep(0.02)
+                    continue
+                if abs(ts - last_ts) < 1e-6:
+                    time.sleep(0.005)
+                    continue
+                last_ts = ts
+                t = float(ts) if stream.is_file else time.perf_counter() - started
+                now = datetime.fromtimestamp(base_dt.timestamp() + t) if stream.is_file else datetime.now()
+                newest["frame"] = (frame, t, now)
+                fresh.set()
+                with self._lock:
+                    view = self._hand_view
+                rendered = self.visualizer.render_hand(frame, view, mirror)
+                with self._lock:
+                    self._latest_raw_bgr, self._latest_frame_bgr = frame, rendered
+                    self._frame_seq += 1
+                    self._last_frame_wall = time.monotonic()
+                time.sleep(0.004)
+        finally:
+            stop.set()
+            fresh.set()
+            recogniser.join(timeout=2.0)
+
+    def _recognise_loop(
+        self, detector: YOLODetector, newest: Dict[str, object], fresh: threading.Event, stop: threading.Event
+    ) -> None:
+        fps = 0.0
+        while True:
+            fresh.wait()
+            fresh.clear()
+            if stop.is_set():
+                return
+            frame, t, now = newest["frame"]  # type: ignore[misc]
+            began = time.perf_counter()
+            try:
+                found = detector.scan(frame, conf=HAND_SCAN_CONF, alternatives=True)
+                with self._lock:
+                    if self._hand is None:
+                        return
+                    events = self._hand.update(found, t, now)
+                    self._hand_view = self._hand.view
+                    self._hand_clock = (t, time.perf_counter())
+                    self._record_hand_events(events)
+            except Exception as exc:
+                with self._lock:
+                    self._error = f"Algılama hatası: {exc}"
+            rate = 1.0 / max(1e-3, time.perf_counter() - began)
+            fps = 0.8 * fps + 0.2 * rate if fps else rate
+            self._latest_fps = fps
+
+    def _record_hand_events(self, events: List[ItemEvent]) -> None:
+        """Log events and refresh the tool list. The caller holds the lock."""
+        if not events:
+            return
+        self._hand_last = events[-1]
+        self._recent_events = (list(reversed(events)) + self._recent_events)[:100]
+        self._latest_statuses = self._hand_statuses()
+        self.logger.log_events(events)
+
+    def _hand_now(self) -> float:
+        """Current time on the clock the session was fed with."""
+        t, wall = self._hand_clock
+        return t + (time.perf_counter() - wall)
+
+    def _hand_choose(self, class_id: str) -> None:
+        """The user says which tool it is."""
+        try:
+            with self._lock:
+                if self._hand is None:
+                    return
+                event = self._hand.choose(class_id, self._hand_now(), datetime.now().replace(microsecond=0))
+                self._hand_view = self._hand.view
+                self._record_hand_events([event])
+        except Exception as exc:
+            messagebox.showerror("Kaydedilemedi", str(exc), parent=self.root)
+
+    def _hand_undo(self) -> bool:
+        with self._lock:
+            event = self._hand_last
+            if event is None or self._hand is None:
+                return False
+            self._hand.undo(event)
+            self._hand_last = None
+            self._recent_events = [e for e in self._recent_events if e is not event]
+            self._latest_statuses = self._hand_statuses()
+        try:
+            self.logger.delete_event(event)
+        except Exception as exc:
+            messagebox.showerror("Kayıt silinemedi", str(exc), parent=self.root)
+        return True
+
+    def _hand_correct(self) -> None:
+        wrong = self._hand_last
+
+        def replace(class_id: str) -> None:
+            if wrong is not None and self._hand_last is wrong and class_id != wrong.item_id:
+                self._hand_undo()
+                self._hand_choose(class_id)
+
+        if wrong is not None:
+            pick_tool(self.root, "Doğru aleti seçin", f"'{wrong.item_name}' kaydı silinir.", replace)
+
+    def _hand_pick(self) -> None:
+        pick_tool(self.root, "Elinizdeki alet hangisi?", "Seçtiğiniz alet kaydedilir.", self._hand_choose)
+
+    def _relearn_background(self) -> None:
+        with self._lock:
+            out = self._hand.out_since if self._hand is not None else {}
+            self._hand = HandheldSession(out)
+            self._hand_view = None
+
+    def _try_photo(self) -> None:
+        """Recognise tools on a photo without logging anything."""
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title="Fotoğraf seç",
+            initialdir=str(resolve_path("data/mta_dataset_raw/images")),
+            filetypes=[("Fotoğraflar", PHOTO_TYPES), ("Tüm dosyalar", "*.*")],
+        )
+        if path:
+            self._show_photo(path)
+
+    def _show_photo(self, path: str) -> None:
+        self.stop_monitoring()
+        image = read_image(Path(path))
+        if image is None:
+            messagebox.showerror("Fotoğraf açılamadı", path, parent=self.root)
+            return
+        self._set_note("Fotoğraf inceleniyor…", WARN)
+        self.root.update_idletasks()
+        try:
+            found = self._load_hand_detector().scan(image, conf=0.4)
+        except Exception as exc:
+            messagebox.showerror("Model açılamadı", str(exc), parent=self.root)
+            return
+        names = list(dict.fromkeys(d["display_name"] for d in found))
+        text = ", ".join(names[:6]) + ("…" if len(names) > 6 else "") if names else "Tanıdık alet bulunamadı"
+        rendered = self.visualizer.render(image, statuses={}, raw_detections=found)
+        with self._lock:
+            self._latest_frame_bgr = rendered
+            self._frame_seq += 1
+        self._fit_video_height()
+        self._set_note(f"{Path(path).name}: {text}", TEXT)
+
+    # --- Periodic UI refresh ---------------------------------------------------
+
+    def _set_note(self, text: str, color: str = MUTED) -> None:
+        """Status line shown while not monitoring."""
+        self._state_note = (text, color)
 
     def _ui_tick(self) -> None:
         with self._lock:
-            frame = self._latest_frame_bgr
             statuses = dict(self._latest_statuses)
             detections = dict(self._latest_detections)
-            fps = self._latest_fps
-            aligned = self._latest_aligned
-            align_method = self._latest_align_method
+            fps, align = self._latest_fps, self._latest_align
             events = list(self._recent_events)
-            err = self._latest_error
-            self._latest_error = None
-            finished = self._stream_finished
+            error, finished = self._error, self._stream_finished
             self._stream_finished = False
-
-        if err:
-            self._set_status_pill("● HATA", "#FCA5A5", RED_BG, RED)
+            last_wall = self._last_frame_wall
+            measured = self._measured_at is not None
+            hand_view, hand_last = self._hand_view, self._hand_last
 
         if finished:
-            self.stop_monitoring()
-            self._set_status_pill("● TAMAMLANDI", "#BAE6FD", SKY_BG, SKY)
+            self.stop_monitoring("Video bitti")
 
-        if frame is not None:
-            self._redraw_canvas()
-
-        # KPIs
-        total = len(statuses)
-        present = sum(1 for s in statuses.values() if s.state == ItemState.PRESENT)
-        missing = sum(1 for s in statuses.values() if s.state == ItemState.MISSING)
-        transit = total - present - missing
-
-        self.kpi_total[0].configure(text=str(total))
-        self.kpi_total[1].configure(text=f"{len(self.zones)} kayıtlı bölge")
-        self.kpi_present[0].configure(text=str(present), fg=EMERALD if present > 0 else TEXT)
-        self.kpi_present[1].configure(text="Sorunsuz izleniyor" if missing == 0 else "Eksik tespit edildi")
-        self.kpi_missing[0].configure(text=str(missing), fg=RED if missing > 0 else TEXT)
-        self.kpi_missing[1].configure(text=f"Geçişte: {transit}")
-
-        # Missing badge
-        if missing > 0:
-            self.missing_badge.configure(text=f"{missing} Eksik", bg=RED_BG, fg="#FCA5A5")
-        elif transit > 0:
-            self.missing_badge.configure(text=f"{transit} Geçişte", bg=AMBER_BG, fg="#FCD34D")
+        if error:
+            status = (error, BAD)
+        elif self._running:
+            if last_wall == 0.0:
+                if self._hand_loading:
+                    status = ("Model yükleniyor…", WARN)
+                elif self._no_signal():
+                    status = ("Görüntü alınamıyor, yeniden deneniyor…", BAD)
+                else:
+                    status = ("Bağlanıyor…", WARN)
+            elif _source_kind(self.config.source) != "file" and time.monotonic() - last_wall > STALL_SEC:
+                status = ("Bağlantı koptu, yeniden deneniyor…", BAD)
+            else:
+                status = ("İzleniyor", OK)
         else:
-            self.missing_badge.configure(text="0 Eksik", bg=EMERALD_BG, fg="#A7F3D0")
+            status = self._state_note or ("Hazır", MUTED)
+        self._set_text(self.status_lbl, *status)
 
-        # Update Missing Treeview
-        for row in self.missing_tree.get_children():
-            self.missing_tree.delete(row)
+        info = f"Algılama: {MODE_LABELS.get(self.config.detector_mode, self.config.detector_mode)}"
+        if self._hand_mode:
+            info = f"{len(CLASS_NAMES)} çeşit malzeme tanınıyor"
+            if self._running and last_wall:
+                info += f"     Saniyede {fps:.0f} kontrol"
+        elif self._running and last_wall:
+            info = f"{fps:.0f} FPS     Hizalama: {align}     {info}"
+        self._set_text(self.info_lbl, info, MUTED)
 
-        now_dt = datetime.now()
-        non_present = [s for s in statuses.values() if s.state != ItemState.PRESENT]
-        non_present.sort(key=lambda s: (0 if s.state == ItemState.MISSING else 1, s.name))
-        for st in non_present:
-            dur_str = "-"
-            if st.state == ItemState.MISSING and st.missing_since:
-                try:
-                    dur_str = _format_duration_tr((now_dt - st.missing_since).total_seconds())
-                except TypeError:
-                    dur_str = "-"
-            elif st.state in (ItemState.SUSPECT_MISSING, ItemState.SUSPECT_RETURNED):
-                dur_str = f"%{int(round(st.pending_progress * 100))}"
-            score = detections[st.item_id].present_score if st.item_id in detections else st.confidence
-            tag = (
-                "missing"
-                if st.state == ItemState.MISSING
-                else ("occluded" if st.state == ItemState.OCCLUDED else "suspect")
-            )
-            self.missing_tree.insert(
-                "",
-                "end",
-                values=(st.name, _state_label_tr(st.state), dur_str, f"%{int(round(score * 100))}"),
-                tags=(tag,),
-            )
-
-        # Update Events Treeview only when list changed
-        key = f"{len(events)}:{events[0].timestamp.isoformat() if events else ''}"
-        if key != self._last_event_count_key:
-            self._last_event_count_key = key
-            for row in self.events_tree.get_children():
-                self.events_tree.delete(row)
-            for ev in events[:50]:
-                t_str = ev.timestamp.strftime("%H:%M:%S")
-                dur_str = _format_duration_tr(ev.duration_sec) if ev.duration_sec is not None else "-"
-                self.events_tree.insert(
-                    "",
-                    "end",
-                    values=(t_str, ev.item_name, _event_label_tr(ev.event_type), dur_str),
-                    tags=(ev.event_type.value,),
-                )
-            self.event_count_lbl.configure(text=f"{len(events)} Olay")
-
-        # Bottom status bar
-        self.sb_fps.configure(text=f"FPS: {fps:.1f}")
-        align_disp = f"{align_method.upper()}" if aligned else "HAM"
-        self.sb_align.configure(text=f"Hizalama: {align_disp}")
-        self.sb_source.configure(text=f"Kaynak: {_source_display(self.config.source)}")
-
+        if self._hand_mode:
+            self.hand_card.show(hand_view, hand_last, self._running, self._running and self._hand_loading)
+        self._redraw_canvas()
+        self._refresh_inventory(statuses, detections, measured)
+        self._refresh_events(events)
         self._after_id = self.root.after(40, self._ui_tick)
 
+    def _no_signal(self) -> bool:
+        """True when a source was started a while ago but has not delivered a single frame."""
+        return self._running and self._last_frame_wall == 0.0 and time.monotonic() - self._waiting_since > NO_SIGNAL_SEC
+
+    @staticmethod
+    def _set_text(lbl: ctk.CTkLabel, text: str, color: str) -> None:
+        if lbl.cget("text") != text or lbl.cget("text_color") != color:
+            lbl.configure(text=text, text_color=color)
+
+    def _show_source(self) -> None:
+        self._set_text(self.title_lbl, _source_display(self.config.source), TEXT)
+        kind = _source_kind(self.config.source)
+        for key, btn in self.source_btns.items():
+            btn.configure(fg_color=RAISED if key == kind else "transparent")
+
+    def _rebuild_rows(self) -> None:
+        for row in self._rows.values():
+            row.destroy()
+        if self._hand_mode:
+            self._rows = {c: _ToolRow(self.tool_list, display_name(c), tool_image(c, 36)) for c in CLASS_NAMES}
+        else:
+            self._rows = {z.item_id: _ToolRow(self.tool_list, z.name) for z in self.zones}
+        self._row_order = []
+
+    def _refresh_inventory(
+        self, statuses: Dict[str, TrackedItemStatus], detections: Dict[str, DetectionResult], measured: bool
+    ) -> None:
+        total = len(statuses)
+        missing = [s for s in statuses.values() if s.missing_since is not None]
+        if not total:
+            self._set_text(self.count_lbl, "0 alet", TEXT)
+            self._set_text(self.count_sub, "Henüz bölge tanımlanmadı", MUTED)
+        elif not measured:
+            self._set_text(self.count_lbl, f"{total} alet", TEXT)
+            self._set_text(self.count_sub, "İzleme henüz başlamadı", MUTED)
+        elif self._hand_mode:
+            self._set_text(self.count_lbl, f"{len(missing)} dışarıda" if missing else "Hepsi yerinde", WARN if missing else TEXT)
+            self._set_text(self.count_sub, f"{total} çeşidin {total - len(missing)} tanesi yerinde", MUTED)
+        elif missing:
+            self._set_text(self.count_lbl, f"{len(missing)} eksik", BAD)
+            self._set_text(self.count_sub, f"{total} aletin {total - len(missing)} tanesi yerinde", MUTED)
+        else:
+            self._set_text(self.count_lbl, "Tamam", TEXT)
+            self._set_text(self.count_sub, f"{total} aletin hepsi yerinde", MUTED)
+
+        now = datetime.now()
+        for item_id, st in statuses.items():
+            row = self._rows.get(item_id)
+            if row is None:
+                continue
+            if not measured:
+                row.show(LINE, "Bekliyor", MUTED, "", "transparent", None)
+                continue
+            color, text = STATE_STYLE[st.state]
+            if self._hand_mode:
+                color, text = (WARN, "Dışarıda") if st.missing_since else (LINE, "Yerinde")
+            if st.state == ItemState.MISSING and st.missing_since:
+                text = f"{text}, {format_duration((now - st.missing_since).total_seconds())}"
+            score = detections[item_id].present_score if item_id in detections else st.confidence
+            pending = st.state in (ItemState.SUSPECT_MISSING, ItemState.SUSPECT_RETURNED)
+            row.show(
+                color,
+                text,
+                MUTED if st.state == ItemState.PRESENT else color,
+                f"%{round(score * 100)}" if st.state == ItemState.PRESENT and not self._hand_mode else "",
+                "transparent" if st.missing_since is None else OUT_BG if self._hand_mode else BAD_BG,
+                round(st.pending_progress, 2) if pending else None,
+            )
+
+        order = [i for i in self._rows if i in statuses]
+        if measured:
+            order.sort(key=lambda i: statuses[i].missing_since is None)  # stable: missing tools first
+        if order != self._row_order:
+            self._row_order = order
+            for idx, item_id in enumerate(order):
+                self._rows[item_id].grid(row=idx, column=0, sticky="ew", pady=1)
+
+        if self._hand_mode:
+            key = tuple(WARN if s.missing_since else LINE for s in statuses.values())
+        else:
+            key = tuple(STATE_STYLE[s.state][0] if measured else LINE for s in statuses.values())
+        if key != self._strip_key:
+            self._strip_key = key
+            self._draw_strip()
+
+    def _draw_strip(self) -> None:
+        self.strip.delete("all")
+        n, w, h = len(self._strip_key), self.strip.winfo_width(), self.strip.winfo_height()
+        if not n or w < 10:
+            return
+        gap = 4 if n <= 24 else 1
+        seg = (w - gap * (n - 1)) / n
+        for i, color in enumerate(self._strip_key):
+            x = i * (seg + gap)
+            self.strip.create_rectangle(x, 0, x + seg, h, fill=color, width=0)
+
+    def _refresh_events(self, events: List[ItemEvent]) -> None:
+        key = f"{len(events)}:{events[0].timestamp.isoformat() if events else ''}:{events[0].item_id if events else ''}"
+        if key == self._events_key:
+            return
+        self._events_key = key
+        self.events_tree.delete(*self.events_tree.get_children())
+        today = datetime.now().date()
+        for ev in events[:50]:
+            fmt = "%H:%M:%S" if ev.timestamp.date() == today else "%d.%m  %H:%M"
+            duration = f"{format_duration(ev.duration_sec)} sonra" if ev.duration_sec is not None else ""
+            self.events_tree.insert(
+                "",
+                "end",
+                image=self._dots[WARN if self._hand_mode and ev.event_type == EventType.TAKEN else EVENT_STYLE[ev.event_type][0]],
+                values=(ev.timestamp.strftime(fmt), ev.item_name, EVENT_STYLE[ev.event_type][1], duration),
+            )
+        if events:
+            self.events_empty.grid_remove()
+        else:
+            self.events_empty.grid(row=1, column=0, sticky="nw", padx=16, pady=4)
+            self.events_empty.lift()
+
     def _redraw_canvas(self) -> None:
-        cw = self.video_canvas.winfo_width()
-        ch = self.video_canvas.winfo_height()
+        cw, ch = self.video_canvas.winfo_width(), self.video_canvas.winfo_height()
         if cw < 20 or ch < 20:
             return
-
         with self._lock:
-            frame = self._latest_frame_bgr
+            frame, seq = self._latest_frame_bgr, self._frame_seq
+        key = (seq, cw, ch, frame is None and (self._running, self._no_signal()))
+        if self._drawn == key:
+            return
+        self._drawn = key
 
         self.video_canvas.delete("all")
         if frame is None:
+            scale = theme.window_scale(self.root)
+            family = theme.font().cget("family")
+            title, hint = "Referans görüntü yok", "Soldan bir kaynak seçip 'Bölgeleri düzenle' ile panoyu tanımlayın."
+            if self._hand_mode:
+                title, hint = "Görüntü kapalı", "Soldan kamerayı seçip 'Başlat'a basın."
+            if self._no_signal():
+                title = "Görüntü alınamıyor"
+                hint = "Kamera takılı mı, başka bir uygulama kullanıyor mu? Telefonda yayın açık mı?"
+            elif self._running:
+                title, hint = "Görüntü bekleniyor", "Kamera açılıyor."
             self.video_canvas.create_text(
-                cw // 2,
-                ch // 2 - 12,
-                text="Görüntü bekleniyor",
-                fill=TEXT,
-                font=("Segoe UI", 14, "bold"),
+                cw // 2, ch // 2 - int(14 * scale), text=title, fill=TEXT,
+                font=(family, -int(16 * scale), "bold"),
             )
             self.video_canvas.create_text(
-                cw // 2,
-                ch // 2 + 16,
-                text="Bir video, webcam veya telefon IP/RTSP akışı seçip 'Başlat'a tıklayın",
-                fill=MUTED,
-                font=("Segoe UI", 10),
+                cw // 2, ch // 2 + int(14 * scale), fill=MUTED, font=(family, -int(13 * scale)),
+                text=hint,
             )
             return
 
         fh, fw = frame.shape[:2]
         scale = min(cw / fw, ch / fh)
-        nw = max(1, int(round(fw * scale)))
-        nh = max(1, int(round(fh * scale)))
-        ox = (cw - nw) // 2
-        oy = (ch - nh) // 2
+        nw, nh = max(1, round(fw * scale)), max(1, round(fh * scale))
+        # Keep zone labels readable at the size actually shown on screen
+        base = max(0.75, min(1.4, fw / 1280.0))
+        self.visualizer.text_scale = theme.window_scale(self.root) / (scale * base)
 
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        resized = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+        resized = cv2.resize(
+            cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
+            (nw, nh),
+            interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR,
+        )
         self._photo = ImageTk.PhotoImage(Image.fromarray(resized))
-        self.video_canvas.create_image(ox, oy, anchor="nw", image=self._photo)
+        self.video_canvas.create_image((cw - nw) // 2, (ch - nh) // 2, anchor="nw", image=self._photo)
+
+    # --- Source, mode and board setup --------------------------------------------
+
+    def _set_source(self, source: Union[str, int]) -> None:
+        self.stop_monitoring()
+        with self._lock:
+            self._error = None
+        self.config.source = source
+        self._reset_tracker()
+        self._show_source()
+        self._set_note("Hazır")
+        self._save_settings()
+
+    def _save_settings(self) -> None:
+        if self.config_path is None:
+            return
+        try:
+            save_config(self.config, self.config_path)
+        except OSError as exc:
+            with self._lock:
+                self._error = f"Ayarlar kaydedilemedi: {exc}"
+
+    def _on_mode_changed(self, choice: str) -> None:
+        new_mode = next(k for k, v in MODE_LABELS.items() if v == choice)
+        if new_mode == self.config.detector_mode:
+            return
+        was_running = self._running
+        self.stop_monitoring()
+        self.config.detector_mode = new_mode
+        self._load_pipeline_assets()
+        self._render_idle_preview()
+        self._save_settings()
+        if was_running:
+            self.start_monitoring()
 
     def _choose_video(self) -> None:
         path = filedialog.askopenfilename(
             parent=self.root,
-            title="Video Dosyası Seç",
-            filetypes=[("Video Dosyaları", "*.mp4 *.avi *.mov *.mkv"), ("Tüm Dosyalar", "*.*")],
+            title="Video dosyası seç",
+            initialdir=str(resolve_path("data/demo")),
+            filetypes=[("Video dosyaları", "*.mp4 *.avi *.mov *.mkv"), ("Tüm dosyalar", "*.*")],
         )
-        if not path:
-            return
-        self.stop_monitoring()
-        self.config.source = path
-        self.sb_source.configure(text=f"Kaynak: {_source_display(path)}")
-        self._set_status_pill("● HAZIR", "#BAE6FD", SKY_BG, SKY)
+        if path:
+            self._set_source(to_project_relative(path))
+
+    def _ask(self, title: str, hint: str, initial: str, ok_text: str, parse: Callable[[str], Union[str, int]]) -> None:
+        """One-field dialog; parse() validates and raises ValueError with a user-facing message."""
+        dlg = theme.dialog(self.root, title, 460, 230)
+        theme.label(dlg, title, 17, bold=True).pack(anchor="w", padx=24, pady=(22, 4))
+        theme.label(dlg, hint, 12, color=MUTED, justify="left").pack(anchor="w", padx=24)
+        field = theme.entry(dlg)
+        field.insert(0, initial)
+        field.pack(fill="x", padx=24, pady=(12, 0))
+        problem = theme.label(dlg, "", 12, color=BAD)
+        problem.pack(anchor="w", padx=24, pady=(4, 0))
+
+        def submit() -> None:
+            try:
+                value = parse(field.get().strip())
+            except ValueError as exc:
+                problem.configure(text=str(exc))
+                return
+            dlg.destroy()
+            self._set_source(value)
+
+        row = ctk.CTkFrame(dlg, fg_color="transparent")
+        row.pack(side="bottom", fill="x", padx=24, pady=(0, 20))
+        theme.button(row, ok_text, submit, "primary", width=110).pack(side="right")
+        theme.button(row, "Vazgeç", dlg.destroy, width=100).pack(side="right", padx=(0, 10))
+        dlg.bind("<Return>", lambda _e: submit())
+        dlg.after(80, field.focus_set)
 
     def _use_webcam(self) -> None:
-        idx = simpledialog.askinteger(
-            "Webcam Seç",
-            "Kamera indeksi (genellikle 0 veya 1):",
-            initialvalue=0,
-            minvalue=0,
-            maxvalue=10,
-            parent=self.root,
-        )
-        if idx is None:
-            return
-        self.stop_monitoring()
-        self.config.source = idx
-        self.sb_source.configure(text=f"Kaynak: {_source_display(idx)}")
-        self._set_status_pill("● HAZIR", "#BAE6FD", SKY_BG, SKY)
+        def parse(value: str) -> int:
+            if not value.isdigit() or int(value) > 10:
+                raise ValueError("0 ile 10 arasında bir sayı girin.")
+            return int(value)
+
+        current = str(self.config.source) if _source_kind(self.config.source) == "webcam" else "0"
+        self._ask("Webcam seç", "Kamera numarası. Dahili kamera genellikle 0, USB kamera 1 olur.", current, "Seç", parse)
 
     def _choose_ip_stream(self) -> None:
-        dlg = tk.Toplevel(self.root)
-        dlg.title("Telefon / IP Kamera Bağlantısı")
-        dlg.configure(bg=BG)
-        dlg.resizable(False, False)
-        dlg.transient(self.root)
-        dlg.grab_set()
+        def parse(value: str) -> str:
+            if not is_stream_url(value):
+                raise ValueError("Adres http://, https:// veya rtsp:// ile başlamalı.")
+            return value
 
-        card = tk.Frame(dlg, bg=CARD, padx=20, pady=18, highlightthickness=1, highlightbackground=BORDER)
-        card.pack(fill="both", expand=True, padx=14, pady=14)
-
-        tk.Label(card, text="HTTP / MJPEG / RTSP Akış Adresi", bg=CARD, fg=TEXT, font=("Segoe UI", 11, "bold")).pack(anchor="w")
-        tk.Label(
-            card,
-            text="Örnek: http://192.168.1.42:8080/video  veya  http://192.168.1.42:8080/shot.jpg\n"
-                 "RTSP: rtsp://kullanici:sifre@192.168.1.50:554/stream1",
-            bg=CARD,
-            fg=MUTED,
-            font=("Segoe UI", 8),
-            justify="left",
-        ).pack(anchor="w", pady=(4, 10))
-
-        cur = str(self.config.source) if str(self.config.source).startswith(("http", "rtsp")) else "http://192.168.1.100:8080/video"
-        url_var = tk.StringVar(value=cur)
-        entry = tk.Entry(
-            card,
-            textvariable=url_var,
-            bg=BG,
-            fg=TEXT,
-            insertbackground=TEXT,
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground=BORDER,
-            highlightcolor=SKY,
-            font=("Segoe UI", 10),
-            width=48,
+        current = str(self.config.source) if _source_kind(self.config.source) == "stream" else "http://192.168.1.42:8080/video"
+        self._ask(
+            "Telefon / IP kamera",
+            "HTTP: http://192.168.1.42:8080/video\nRTSP: rtsp://kullanici:sifre@192.168.1.50:554/stream1",
+            current,
+            "Seç",
+            parse,
         )
-        entry.pack(fill="x", ipady=5)
-        entry.focus_set()
-
-        btns = tk.Frame(card, bg=CARD)
-        btns.pack(fill="x", pady=(14, 0))
-
-        def _ok() -> None:
-            url = url_var.get().strip()
-            if not url:
-                return
-            self.stop_monitoring()
-            self.config.source = url
-            self.sb_source.configure(text=f"Kaynak: {_source_display(url)}")
-            self._set_status_pill("● HAZIR", "#BAE6FD", SKY_BG, SKY)
-            dlg.destroy()
-
-        self._make_btn(btns, "Bağlan", _ok, bg=EMERALD, fg="#0F172A").pack(side="right", padx=(8, 0))
-        self._make_btn(btns, "İptal", dlg.destroy, bg=BORDER).pack(side="right")
-        dlg.bind("<Return>", lambda _e: _ok())
 
     def _capture_reference(self) -> None:
         with self._lock:
             raw = self._latest_raw_bgr.copy() if self._latest_raw_bgr is not None else None
         if raw is None:
-            messagebox.showinfo(
-                "Görüntü Yok",
-                "Referans almak için önce bir akış başlatıp görüntü yakalayın.",
-                parent=self.root,
-            )
+            messagebox.showinfo("Görüntü yok", "Referans almak için önce izlemeyi başlatın.", parent=self.root)
             return
-
         if not messagebox.askyesno(
-            "Referans Al",
-            "Mevcut kare yeni referans görüntü olarak ayarlansın mı?\n"
-            "(Tüm aletler şu an yerinde kabul edilecek ve sayaçlar sıfırlanacaktır.)",
+            "Referans al",
+            "Şu anki kare yeni referans olsun mu?\n\nTüm aletler yerinde kabul edilir ve sayaçlar sıfırlanır.",
             parent=self.root,
         ):
             return
 
-        self.ref_bgr = raw
-        _write_image_unicode(self.config.reference_path, raw)
-        self.aligner.set_reference(raw)
-        if self.detector is not None:
-            self.detector.set_reference(raw, self.zones)
-        if self.tracker is not None:
-            self.tracker.reset()
-        self._set_status_pill("● REFERANS GÜNCELLENDİ", "#A7F3D0", EMERALD_BG, EMERALD)
+        was_running = self._running
+        self.stop_monitoring()
+        # The demo reference belongs to the repository; user captures go to a separate file
+        self.config.reference_path = protect_demo_file(self.config.reference_path, DEMO_REFERENCE, CUSTOM_REFERENCE)
+        try:
+            write_image(resolve_path(self.config.reference_path), raw)
+        except (OSError, RuntimeError) as exc:
+            messagebox.showerror("Referans kaydedilemedi", str(exc), parent=self.root)
+            return
+        self._save_settings()
+        self._load_pipeline_assets()
+        self._render_idle_preview()
+        self._set_note("Referans güncellendi", OK)
+        if was_running and _source_kind(self.config.source) != "file":
+            self.start_monitoring()
 
     def _open_calibrator(self) -> None:
         was_running = self._running
-        if was_running:
-            self.stop_monitoring()
-
+        self.stop_monitoring()
+        zones_out = protect_demo_file(self.config.zones_path, DEMO_ZONES, CUSTOM_ZONES)
+        ref_out = protect_demo_file(self.config.reference_path, DEMO_REFERENCE, CUSTOM_REFERENCE)
         saved = run_calibrator(
-            source=self.config.source,
-            zones_out_path=self.config.zones_path,
-            ref_out_path=self.config.reference_path,
+            source=resolve_source(self.config.source),
+            zones_out_path=resolve_path(zones_out),
+            ref_out_path=resolve_path(ref_out),
             parent=self.root,
+            initial_zones=self.zones,
         )
         if saved:
+            self.config.zones_path, self.config.reference_path = zones_out, ref_out
+            self._save_settings()
             self._load_pipeline_assets()
-            self._render_initial_preview()
-            messagebox.showinfo("Kalibrasyon Kaydedildi", "Yeni bölgeler ve referans görüntü yüklendi.", parent=self.root)
+            self._render_idle_preview()
+            self._set_note(f"Bölgeler kaydedildi: {zones_out}", OK)
         elif was_running:
             self.start_monitoring()
+
+    # --- Reports -------------------------------------------------------------
+
+    def _table(self, parent: ctk.CTkBaseClass, columns: List[tuple], rows: List[tuple]) -> ttk.Treeview:
+        scale = theme.window_scale(self.root)
+        tree = ttk.Treeview(
+            parent, columns=[c[0] for c in columns], show="headings", style="App.Treeview",
+            selectmode="none", height=min(8, max(1, len(rows))),
+        )
+        for name, width in columns:
+            tree.heading(name, text=name, anchor="w")
+            tree.column(name, width=int(width * scale), anchor="w")
+        for row in rows:
+            tree.insert("", "end", values=row)
+        return tree
 
     def _open_check_modal(self) -> None:
         with self._lock:
             statuses = dict(self._latest_statuses)
-        missing = [s for s in statuses.values() if s.state == ItemState.MISSING]
-        now_dt = datetime.now()
+            measured_at = self._measured_at
+        if measured_at is None:
+            messagebox.showinfo(
+                "Henüz ölçüm yok", "Kontrol için önce izlemeyi başlatın; aletler henüz görülmedi.", parent=self.root
+            )
+            return
 
-        snapshot_path: Optional[Path] = None
+        # missing_since also covers missing tools whose zone is momentarily blocked by a hand
+        missing = [s for s in statuses.values() if s.missing_since is not None]
+        now = datetime.now()
+        saved_as = ""
         try:
-            snapshot_path = self.logger.log_check_snapshot(missing, now=now_dt)
+            saved_as = f"Kaydedildi: {self.logger.log_check_snapshot(missing, now=now).name}"
         except Exception as exc:
-            messagebox.showwarning("Kayıt Uyarısı", f"Kontrol kaydı yazılamadı: {exc}", parent=self.root)
+            messagebox.showwarning("Kontrol kaydedilemedi", str(exc), parent=self.root)
 
-        dlg = tk.Toplevel(self.root)
-        dlg.title("Anlık Kontrol Raporu")
-        dlg.configure(bg=BG)
-        dlg.geometry("560x420")
-        dlg.transient(self.root)
-        dlg.grab_set()
+        dlg = theme.dialog(self.root, "Kontrol sonucu", 540, 420 if missing else 240)
+        color, background = (OK, OK_BG) if not missing else (WARN, OUT_BG) if self._hand_mode else (BAD, BAD_BG)
+        head = ctk.CTkFrame(dlg, fg_color=background, corner_radius=12)
+        head.pack(fill="x", padx=20, pady=(20, 12))
+        title = f"{len(missing)} alet eksik" if missing else "Tüm aletler yerinde"
+        if missing and self._hand_mode:
+            title = f"{len(missing)} alet dışarıda"
+        theme.label(head, title, 20, bold=True, color=color).pack(anchor="w", padx=18, pady=(14, 0))
+        when = now.strftime("%d.%m.%Y %H:%M:%S")
+        if not self._running and not self._hand_mode:
+            when += "  (izleme kapalı, son görüntüye göre)"
+        theme.label(head, when, 12, color=TEXT).pack(anchor="w", padx=18, pady=(0, 14))
 
-        hdr_color = RED_BG if missing else EMERALD_BG
-        hdr_accent = RED if missing else EMERALD
-        hdr = tk.Frame(dlg, bg=hdr_color, highlightthickness=1, highlightbackground=hdr_accent)
-        hdr.pack(fill="x", padx=14, pady=(14, 8))
-
-        title_txt = (
-            f"DİKKAT: {len(missing)} Malzeme Eksik!" if missing else "Tüm Malzemeler Yerinde!"
-        )
-        tk.Label(hdr, text=title_txt, bg=hdr_color, fg=TEXT, font=("Segoe UI", 13, "bold")).pack(
-            anchor="w", padx=14, pady=(10, 2)
-        )
-        tk.Label(
-            hdr,
-            text=f"Kontrol zamanı: {now_dt.strftime('%d.%m.%Y %H:%M:%S')}",
-            bg=hdr_color,
-            fg="#E2E8F0",
-            font=("Segoe UI", 9),
-        ).pack(anchor="w", padx=14, pady=(0, 10))
-
-        body = tk.Frame(dlg, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        body.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        foot = ctk.CTkFrame(dlg, fg_color="transparent")
+        foot.pack(side="bottom", fill="x", padx=20, pady=(0, 18))
+        theme.label(foot, saved_as, 12, color=MUTED).pack(side="left")
+        theme.button(foot, "Kapat", dlg.destroy, width=100).pack(side="right")
 
         if missing:
-            tree = ttk.Treeview(
-                body, columns=("name", "since", "dur"), show="headings", style="Dark.Treeview"
+            body = theme.panel(dlg)
+            body.pack(fill="both", expand=True, padx=20, pady=(0, 14))
+            rows = [
+                (s.name, s.missing_since.strftime("%H:%M:%S"), format_duration((now - s.missing_since).total_seconds()))
+                for s in missing
+            ]
+            self._table(body, [("Alet", 220), ("Alındığı saat", 120), ("Geçen süre", 120)], rows).pack(
+                fill="both", expand=True, padx=10, pady=10
             )
-            tree.heading("name", text="Eksik Malzeme")
-            tree.heading("since", text="Alınma Saati")
-            tree.heading("dur", text="Geçen Süre")
-            tree.column("name", width=220, anchor="w")
-            tree.column("since", width=120, anchor="center")
-            tree.column("dur", width=120, anchor="center")
-            for st in missing:
-                since_str = st.missing_since.strftime("%H:%M:%S") if st.missing_since else "-"
-                dur_str = (
-                    _format_duration_tr((now_dt - st.missing_since).total_seconds())
-                    if st.missing_since
-                    else "-"
-                )
-                tree.insert("", "end", values=(st.name, since_str, dur_str), tags=("missing",))
-            tree.tag_configure("missing", foreground="#FCA5A5")
-            tree.pack(fill="both", expand=True, padx=8, pady=8)
-        else:
-            tk.Label(
-                body,
-                text="✓ Eksik veya kayıp malzeme tespit edilmedi.",
-                bg=CARD,
-                fg="#6EE7B7",
-                font=("Segoe UI", 11, "bold"),
-            ).pack(expand=True)
-
-        foot = tk.Frame(dlg, bg=BG)
-        foot.pack(fill="x", padx=14, pady=(0, 14))
-        if snapshot_path:
-            tk.Label(
-                foot,
-                text=f"Kayıt: {snapshot_path.name}",
-                bg=BG,
-                fg=MUTED,
-                font=("Segoe UI", 8),
-            ).pack(side="left")
-        self._make_btn(foot, "Kapat", dlg.destroy, bg=BORDER).pack(side="right")
 
     def _open_summary_modal(self) -> None:
         with self._lock:
             statuses = dict(self._latest_statuses)
-
         try:
             summary = self.logger.generate_daily_summary(statuses, export_markdown=True)
         except Exception as exc:
-            messagebox.showerror("Özet Hatası", f"Gün sonu özeti oluşturulamadı:\n{exc}", parent=self.root)
+            messagebox.showerror("Özet oluşturulamadı", str(exc), parent=self.root)
             return
 
-        dlg = tk.Toplevel(self.root)
-        dlg.title("Gün Sonu Özeti")
-        dlg.configure(bg=BG)
-        dlg.geometry("680x520")
-        dlg.transient(self.root)
-        dlg.grab_set()
+        used = summary["most_used_items"]
+        dlg = theme.dialog(self.root, "Gün sonu özeti", 680, 540)
+        day = datetime.strptime(summary["date"], "%Y-%m-%d").strftime("%d.%m.%Y")
+        theme.label(dlg, f"Gün sonu özeti, {day}", 18, bold=True).pack(anchor="w", padx=24, pady=(22, 14))
 
-        card = tk.Frame(dlg, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        card.pack(fill="both", expand=True, padx=14, pady=(14, 8))
+        stats = ctk.CTkFrame(dlg, fg_color="transparent")
+        stats.pack(fill="x", padx=24)
+        now_missing = summary["currently_missing"]
+        for i, (value, text, color) in enumerate(
+            (
+                (now_missing, "şu an dışarıda" if self._hand_mode else "şu an eksik", TEXT if not now_missing else WARN if self._hand_mode else BAD),
+                (summary["total_taken_events"], "kez alındı", TEXT),
+                (summary["total_returned_events"], "kez geri kondu", TEXT),
+                (format_duration(summary["avg_missing_sec"]), "ortalama dışarıda", TEXT),
+            )
+        ):
+            stats.grid_columnconfigure(i, weight=1, uniform="s")
+            cell = theme.panel(stats)
+            cell.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 5, 0 if i == 3 else 5))
+            theme.label(cell, str(value), 22, bold=True, color=color).pack(anchor="w", padx=14, pady=(10, 0))
+            theme.label(cell, text, 12, color=MUTED).pack(anchor="w", padx=14, pady=(0, 10))
 
-        tk.Label(
-            card,
-            text=f"Gün Sonu Raporu — {summary.get('date', '')}",
-            bg=CARD,
-            fg=TEXT,
-            font=("Segoe UI", 13, "bold"),
-        ).pack(anchor="w", padx=16, pady=(14, 10))
+        foot = ctk.CTkFrame(dlg, fg_color="transparent")
+        foot.pack(side="bottom", fill="x", padx=24, pady=(0, 20))
+        theme.label(foot, f"Rapor: {to_project_relative(summary['report_path'])}", 12, color=MUTED).pack(side="left")
+        theme.button(foot, "Kapat", dlg.destroy, width=90).pack(side="right")
+        theme.button(foot, "Klasörü aç", self._open_log_dir, icon="folder", width=120).pack(side="right", padx=(0, 10))
 
-        stats_grid = tk.Frame(card, bg=CARD)
-        stats_grid.pack(fill="x", padx=14, pady=(0, 10))
-        stats_grid.columnconfigure((0, 1, 2, 3), weight=1, uniform="sum")
-
-        items = [
-            ("TOPLAM", str(summary.get("total_items", 0)), SKY),
-            ("ŞU AN EKSİK", str(summary.get("currently_missing", 0)), RED),
-            ("ALINDI", str(summary.get("total_taken_events", 0)), AMBER),
-            ("GERİ KONDU", str(summary.get("total_returned_events", 0)), EMERALD),
-        ]
-        for i, (lbl, val, col) in enumerate(items):
-            box = tk.Frame(stats_grid, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
-            box.grid(row=0, column=i, sticky="ew", padx=4)
-            tk.Label(box, text=lbl, bg=SURFACE, fg=MUTED, font=("Segoe UI", 8, "bold")).pack(pady=(8, 0))
-            tk.Label(box, text=val, bg=SURFACE, fg=col, font=("Segoe UI", 18, "bold")).pack(pady=(0, 8))
-
-        text_box = tk.Text(
-            card,
-            bg=SURFACE,
-            fg=TEXT,
-            font=("Consolas", 9),
-            relief="flat",
-            wrap="word",
-            highlightthickness=1,
-            highlightbackground=BORDER,
-            padx=10,
-            pady=10,
-        )
-        text_box.pack(fill="both", expand=True, padx=14, pady=(0, 12))
-
-        report_path = summary.get("report_path")
-        content_lines = [
-            f"Ortalama Eksik Kalma Süresi: {summary.get('avg_missing_sec', 0.0):.1f} sn",
-            "",
-            "En Çok Kullanılan Malzemeler:",
-        ]
-        most_used = summary.get("most_used_items") or []
-        if most_used:
-            for entry in most_used:
-                if isinstance(entry, dict):
-                    name = entry.get("item_name", entry.get("name", entry.get("item_id")))
-                    taken = entry.get("taken_count", entry.get("count", 0))
-                    returned = entry.get("returned_count", 0)
-                    tot_sec = entry.get("total_missing_sec", 0.0)
-                    content_lines.append(
-                        f"  - {name}: {taken} alındı, {returned} iade (toplam {tot_sec:.1f} sn)"
-                    )
-                elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
-                    content_lines.append(f"  - {entry[0]}: {entry[1]} kez")
-                else:
-                    content_lines.append(f"  - {entry}")
+        body = theme.panel(dlg)
+        body.pack(fill="both", expand=True, padx=24, pady=14)
+        if used:
+            rows = [
+                (u["item_name"], u["taken_count"], u["returned_count"], format_duration(u["total_missing_sec"]))
+                for u in used
+            ]
+            self._table(body, [("Alet", 230), ("Alındı", 90), ("Geri kondu", 100), ("Dışarıda", 130)], rows).pack(
+                fill="both", expand=True, padx=10, pady=10
+            )
         else:
-            content_lines.append("  (Henüz kayıt yok)")
+            theme.label(body, "Bugün henüz alınan veya geri konan alet yok.", 13, color=MUTED).pack(padx=16, pady=16, anchor="w")
 
-        content_lines.extend(["", "Şu An Eksik Olan Malzemeler:"])
-        missing_detail = summary.get("missing_items_detail") or []
-        if missing_detail:
-            for entry in missing_detail:
-                if isinstance(entry, dict):
-                    content_lines.append(
-                        f"  - {entry.get('name', entry.get('item_id'))} (Alınma: {entry.get('missing_since', '-')})"
-                    )
-                else:
-                    content_lines.append(f"  - {entry}")
-        else:
-            content_lines.append("  (Eksik malzeme yok)")
-
-        if report_path:
-            content_lines.extend(["", f"Dışa Aktarılan Rapor: {report_path}"])
-
-        text_box.insert("1.0", "\n".join(content_lines))
-        text_box.configure(state="disabled")
-
-        foot = tk.Frame(dlg, bg=BG)
-        foot.pack(fill="x", padx=14, pady=(0, 14))
-
-        def _open_log_dir() -> None:
-            log_dir = Path(self.config.log_dir).resolve()
-            log_dir.mkdir(parents=True, exist_ok=True)
+    def _open_log_dir(self) -> None:
+        log_dir = str(self.logger.log_dir)
+        try:
             if sys.platform.startswith("win"):
-                os.startfile(str(log_dir))  # type: ignore[attr-defined]
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(log_dir)])
+                os.startfile(log_dir)  # type: ignore[attr-defined]
             else:
-                subprocess.Popen(["xdg-open", str(log_dir)])
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", log_dir])
+        except OSError:
+            messagebox.showinfo("Kayıt klasörü", log_dir, parent=self.root)
 
-        self._make_btn(foot, "Klasörü Aç", _open_log_dir, bg=SKY, fg="#0F172A").pack(side="left")
-        self._make_btn(foot, "Kapat", dlg.destroy, bg=BORDER).pack(side="right")
+    # --- Lifecycle -------------------------------------------------------------
 
     def _on_close(self) -> None:
         if self._after_id is not None:
-            try:
-                self.root.after_cancel(self._after_id)
-            except Exception:
-                pass
+            self.root.after_cancel(self._after_id)
         self.stop_monitoring()
-        try:
-            self.logger.close()
-        except Exception:
-            pass
-        if self.config_path and self.config_path.exists():
-            try:
-                save_config(self.config, self.config_path)
-            except Exception:
-                pass
+        self.logger.close()
+        self._save_settings()
         self.root.destroy()
 
     def run(self) -> None:

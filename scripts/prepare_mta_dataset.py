@@ -20,14 +20,19 @@ import json
 import random
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_SOURCE_DIR = Path(r"C:\Users\Behzat\Downloads\Mobile Devices")
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.paths import read_image, to_project_relative, write_image  # noqa: E402
+
+DEFAULT_SOURCE_DIR = Path.home() / "Downloads" / "Mobile Devices"
 DEFAULT_DATE = "2026-12-24"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "data" / "mta_dataset_raw"
 DEFAULT_CATALOG_PATH = PROJECT_ROOT / "assets" / "mta_tools_catalog.jpg"
@@ -253,7 +258,7 @@ def build_catalog_sheet(
         src_path = photo_map.get(fname)
         if src_path is not None and src_path.exists():
             used_files.append(fname)
-            bgr = cv2.imread(str(src_path))
+            bgr = read_image(src_path)
             if bgr is not None:
                 from PIL import ImageFilter
 
@@ -328,6 +333,9 @@ def prepare_dataset(args: argparse.Namespace) -> int:
     catalog_path = Path(args.catalog_path)
 
     print(f"[INFO] Kaynak klasör: {source_dir} | Tarih filtresi: {target_date.isoformat()}")
+    if not source_dir.is_dir():
+        print("[HATA] Kaynak klasör bulunamadı. --source-dir ile ham medya klasörünü verin.", file=sys.stderr)
+        return 1
     photos, videos = list_files_for_date(source_dir, target_date)
     print(f"[INFO] Tarihle eşleşen: {len(photos)} fotoğraf, {len(videos)} video")
 
@@ -347,7 +355,7 @@ def prepare_dataset(args: argparse.Namespace) -> int:
 
     # 1) Fotoğrafları işle
     for p in photos:
-        img = cv2.imread(str(p))
+        img = read_image(p)
         if img is None:
             continue
         resized = resize_max_dim(img, max_dim=args.max_dim)
@@ -404,7 +412,7 @@ def prepare_dataset(args: argparse.Namespace) -> int:
     for split_name, subset in (("train", train_items), ("val", val_items)):
         for fname, img, origin, sharp in subset:
             dst = output_dir / "images" / split_name / fname
-            cv2.imwrite(str(dst), img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            write_image(dst, img, [cv2.IMWRITE_JPEG_QUALITY, 90])
             manifest_entries.append(
                 {
                     "file": fname,
@@ -423,7 +431,7 @@ def prepare_dataset(args: argparse.Namespace) -> int:
     manifest = {
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "date_filter": target_date.isoformat(),
-        "source_dir": str(source_dir),
+        "source_dir": source_dir.name,
         "params": {
             "max_dim": args.max_dim,
             "photo_blur_thresh": args.photo_blur_thresh,
@@ -439,7 +447,7 @@ def prepare_dataset(args: argparse.Namespace) -> int:
             "val_count": len(val_items),
             "photos": photo_stats,
             "videos": video_stats,
-            "catalog_path": str(cat_path),
+            "catalog_path": to_project_relative(cat_path),
             "catalog_size_bytes": cat_size,
             "catalog_items_used": cat_used,
         },
