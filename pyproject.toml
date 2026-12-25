@@ -23,6 +23,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Faster recognition on a CPU, see scripts/export_onnx.py
+onnx = [
+    "onnx>=1.16.0",
+    "onnxruntime>=1.18.0",
+]
+# Small ESP32 / Arduino display, see src/hardware_bridge.py
+hardware = [
+    "pyserial>=3.5",
+]
 dev = [
     "ruff>=0.4.0",
     "black>=24.0.0",
@@ -34,6 +43,9 @@ Repository = "https://github.com/bisaroglu/atolye_cv_takip"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["src*"]
+
+[tool.setuptools.package-data]
+src = ["web_panel.html"]
 
 [tool.ruff]
 line-length = 100
