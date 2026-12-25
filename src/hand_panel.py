@@ -10,6 +10,7 @@ import customtkinter as ctk
 from PIL import Image
 
 from src import theme
+from src.borrowers import fold
 from src.handheld import HandPhase, HandView
 from src.models import EventType, ItemEvent
 from src.palette import BUSY, LINE, MUTED, OK, OK_BG, OUT_BG, PANEL, TEXT, WARN, format_duration
@@ -193,14 +194,14 @@ def pick_tool(parent: Any, title: str, hint: str, on_pick: Callable[[str], None]
         on_pick(cls)
 
     tiles: List[tuple] = []
-    for cls in sorted(CLASS_NAMES, key=lambda c: _fold(display_name(c))):
+    for cls in sorted(CLASS_NAMES, key=lambda c: fold(display_name(c))):
         name = fill(display_name(cls), 22)
         tile = theme.button(grid, name, lambda c=cls: choose(c), height=116, width=150)
         tile.configure(image=tool_image(cls, 68), compound="top", font=theme.font(12))
-        tiles.append((_fold(display_name(cls)), tile))
+        tiles.append((fold(display_name(cls)), tile))
 
     def arrange(_event: object = None) -> None:
-        wanted = _fold(search.get())
+        wanted = fold(search.get())
         shown = 0
         for name, tile in tiles:
             if wanted in name:
@@ -212,8 +213,3 @@ def pick_tool(parent: Any, title: str, hint: str, on_pick: Callable[[str], None]
     search.bind("<KeyRelease>", arrange)
     arrange()
     dlg.after(80, search.focus_set)
-
-
-def _fold(text: str) -> str:
-    """Lower case without Turkish accents, so that "cekic" finds "Çekiç"."""
-    return text.translate(str.maketrans("İIĞÜŞÖÇığüşöç", "iigusocigusoc")).lower()

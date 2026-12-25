@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, List, Optional
 from unittest import mock
@@ -14,7 +15,7 @@ from unittest import mock
 import numpy as np
 
 from src.config import AppConfig, load_config
-from src.models import EventType
+from src.models import EventType, ItemEvent, ItemState, TrackedItemStatus
 from src.paths import write_image
 from src.tool_catalog import display_name
 
@@ -208,6 +209,66 @@ class PhotoWindowTests(WindowTestCase):
         self.show()
         self.assertEqual(self.boxes, [("showerror", "Fotoğraf incelenemedi", "model yok")])
         self.assertIsNone(self.app._still)
+
+
+class PersonWindowTests(WindowTestCase):
+    def type_name(self, name: str) -> None:
+        self.app.person_bar.box.set(name)
+        self.app._set_borrower(self.app.person_bar.box.get())  # what every key does
+
+    def test_name_is_used_before_enter_and_remembered_after(self) -> None:
+        self.type_name("  Şule  Öğüt")
+        event = self.app._hand_record("makas", EventType.TAKEN)
+        self.assertEqual(event.borrower, "Şule Öğüt")
+        self.app.person_bar._entered(None)
+        self.type_name("sule ogut")  # the known spelling is kept
+        self.app._remember_borrower()
+        self.assertEqual(self.app.person_bar.box.get(), "Şule Öğüt")
+        self.app.person_bar._picked("Kişi yok")
+        self.assertEqual(self.app._hand.borrower, "")
+        config = load_config(self.config_path)
+        self.assertEqual((config.borrower, config.recent_borrowers), ("", ["Şule Öğüt"]))
+        self.pump()
+        self.assertTrue(self.app._rows["makas"].state.cget("text").endswith("Şule Öğüt"))
+
+    def test_late_tools_are_first_and_red(self) -> None:
+        from src.palette import BAD
+
+        for name, cls, minutes in (("Ali", "makas", 5), ("Ayşe", "cekic", 130)):
+            self.app._set_borrower(name)
+            now = datetime.now() - timedelta(minutes=minutes)
+            self.app._record_hand_events([self.app._hand.record(cls, EventType.TAKEN, now)])
+        self.pump()
+        self.assertEqual(self.app._row_order[:2], ["cekic", "makas"])
+        row = self.app._rows["cekic"].state
+        self.assertEqual((row.cget("text").split(",")[0], row.cget("text_color")), ("Gecikti", BAD))
+        self.assertTrue(self.app.count_sub.cget("text").startswith("1 alet gecikti"))
+        self.app._open_check_modal()
+        self.assertIn("2 alet dışarıda, 1 tanesi gecikti", self.texts(self.dialog()))
+
+    def test_limit_can_be_changed_in_the_settings(self) -> None:
+        self.app._open_settings()
+        dlg = self.dialog()
+        field = next(w for w in self.widgets(dlg) if type(w).__name__ == "CTkEntry")
+        field.delete(0, "end"), field.insert(0, "yarım saat")
+        self.button("Kaydet", dlg).invoke()
+        self.assertEqual(self.app.config.overdue_minutes, 120)
+        field.delete(0, "end"), field.insert(0, "30")
+        self.button("Kaydet", dlg).invoke()
+        self.assertEqual(load_config(self.config_path).overdue_minutes, 30)
+
+    def test_board_modes_name_the_person_who_took_the_tool(self) -> None:
+        def event(kind: EventType) -> ItemEvent:
+            return ItemEvent(datetime.now(), "makas", "Makas", kind, 1.0)
+
+        status = TrackedItemStatus("makas", "Makas", (0, 0, 1, 1), ItemState.MISSING, 1.0)
+        self.app._set_borrower("Ali")
+        taken, back = event(EventType.TAKEN), event(EventType.RETURNED)
+        self.app._add_borrowers({"makas": status}, [taken])
+        self.app._set_borrower("Ayşe")
+        self.app._add_borrowers({}, [back])
+        self.assertEqual([taken.borrower, back.borrower, status.units_out[0].borrower], ["Ali"] * 3)
+        self.assertEqual(taken.record_id, back.record_id)
 
 
 if __name__ == "__main__":

@@ -19,7 +19,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
+from src.borrowers import units_of, who_has_what
 from src.models import BorrowRecord, EventType, ItemEvent, ItemState, TrackedItemStatus
+from src.palette import format_duration
 from src.paths import resolve_path
 
 log = logging.getLogger(__name__)
@@ -101,6 +103,11 @@ def _csv_text(rows: Iterable[Sequence[Any]]) -> str:
     return buffer.getvalue()
 
 
+def _as_text(value: str) -> str:
+    """Typed text that Excel shows as it is instead of running it as a formula."""
+    return f"'{value}" if value[:1] in "=+-@" and value else value
+
+
 def _csv_row(row: Dict[str, Any]) -> List[Any]:
     """One event the way it is written to the CSV."""
     duration = row["duration_sec"]
@@ -114,7 +121,7 @@ def _csv_row(row: Dict[str, Any]) -> List[Any]:
         "" if duration is None else f"{float(duration):.2f}",
         row["zone_bbox"] or "",
         row["notes"] or "",
-        row["borrower"] or "",
+        _as_text(row["borrower"] or ""),
     ]
 
 
@@ -329,6 +336,10 @@ class EventLogger:
                     "bbox": [int(v) for v in item.bbox] if item.bbox is not None else None,
                     "total_taken_count": int(item.total_taken_count),
                     "total_missing_sec": round(float(item.total_missing_sec), 2),
+                    "stock_count": item.stock_count,
+                    "units_out": [
+                        {"borrower": u.borrower, "taken_at": u.taken_at.isoformat(timespec="seconds")} for u in item.units_out
+                    ],
                 }
             )
 
@@ -346,13 +357,14 @@ class EventLogger:
             _write_atomically(json_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
             header = [
                 "timestamp", "session", "item_id", "name", "state", "confidence", "missing_since", "bbox",
-                "total_taken_count", "total_missing_sec",
+                "total_taken_count", "total_missing_sec", "out_count", "borrowers",
             ]
             table = [
                 [
                     ts_iso, self.session_name, row["item_id"], row["name"], row["state"], f"{row['confidence']:.4f}",
                     row["missing_since"] or "", _format_bbox(tuple(row["bbox"])) if row["bbox"] else "",
-                    row["total_taken_count"], f"{row['total_missing_sec']:.2f}",
+                    row["total_taken_count"], f"{row['total_missing_sec']:.2f}", len(row["units_out"]) or 1,
+                    _as_text(", ".join(u["borrower"] for u in row["units_out"] if u["borrower"])),
                 ]
                 for row in items_payload
             ]
@@ -456,9 +468,16 @@ class EventLogger:
         statuses: Dict[str, TrackedItemStatus],
         target_date: Optional[str] = None,
         export_markdown: bool = True,
+        overdue_minutes: float = 0,
+        units_out: Optional[Sequence[Tuple[str, BorrowRecord]]] = None,
     ) -> Dict[str, Any]:
-        """Generate daily summary metrics and optionally export Turkish Markdown + JSON."""
-        date_str = target_date or datetime.now().strftime("%Y-%m-%d")
+        """Generate daily summary metrics and optionally export Turkish Markdown + JSON.
+
+        `units_out` are the (name, record) pairs that are out now, for callers that have no statuses.
+        """
+        now = datetime.now()
+        date_str = target_date or now.strftime("%Y-%m-%d")
+        who = who_has_what(units_of(statuses.values()) if units_out is None else units_out, now, overdue_minutes)
 
         with self._lock:
             if self._closed:
@@ -560,7 +579,9 @@ class EventLogger:
             "date": date_str,
             "session": self.session_name,
             "total_items": len(statuses),
-            "currently_missing": len(missing_items_detail),
+            "currently_missing": len(who) or len(missing_items_detail),
+            "overdue_minutes": overdue_minutes,
+            "who_has_what": who,
             "total_taken_events": total_taken,
             "total_returned_events": total_returned,
             "total_check_missing_events": total_check_missing,
@@ -578,11 +599,8 @@ class EventLogger:
             summary["json_report_path"] = str(json_path)
 
             md_text = self._render_markdown_summary(summary)
-            md_path.write_text(md_text, encoding="utf-8")
-            json_path.write_text(
-                json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
+            _write_atomically(md_path, md_text)
+            _write_atomically(json_path, json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
 
         return summary
 
@@ -598,9 +616,24 @@ class EventLogger:
             f"- **Kontrol Eksik Kaydı:** {summary['total_check_missing_events']}",
             f"- **Ortalama Dışarıda Kalma Süresi:** {summary['avg_missing_sec']:.2f} sn",
             "",
-            "## Şu An Eksik Malzemeler",
+            "## Kimde Ne Var?",
             "",
         ]
+        if summary["who_has_what"]:
+            lines.append("| Kişi / Masa | Alet | Alındığı Zaman | Geçen Süre | Durum |")
+            lines.append("| :--- | :--- | :--- | ---: | :--- |")
+            for unit in summary["who_has_what"]:
+                person = unit["borrower"].replace("|", "\\|")
+                taken = datetime.fromisoformat(unit["taken_at"]).strftime("%d.%m.%Y %H:%M")
+                lines.append(
+                    f"| {person} | {unit['name']} | {taken} | {format_duration(unit['out_sec'])} | "
+                    f"{'**GECİKTİ**' if unit['overdue'] else 'Dışarıda'} |"
+                )
+            if summary["overdue_minutes"] > 0:
+                lines.extend(["", f"Gecikme sınırı: {summary['overdue_minutes']:g} dakika."])
+        else:
+            lines.append("Şu an kimsede alet görünmüyor.")
+        lines.extend(["", "## Şu An Eksik Malzemeler", ""])
 
         missing = summary["missing_items_detail"]
         if missing:

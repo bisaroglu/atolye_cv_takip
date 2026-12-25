@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import yaml
 
+from src.borrowers import clean_name
 from src.models import ZoneSpec
 from src.paths import resolve_path
 from src.tool_catalog import CLASS_NAMES
@@ -34,6 +35,11 @@ class AppConfig:
     log_dir: str = "data/logs"
     target_fps: float = 15.0
     loop_video: bool = False
+    none_veto_thresh: float = 0.5  # explained in src/detectors/tool_classifier.py
+    min_margin_over_none: float = -0.2
+    borrower: str = ""  # person or bench that takes the next tool
+    recent_borrowers: List[str] = field(default_factory=list)
+    overdue_minutes: float = 120.0  # a tool that is out longer is highlighted; 0 switches this off
     stock: Dict[str, int] = field(default_factory=dict)  # changes made in the app to configs/inventory_stock.yaml
 
 
@@ -135,6 +141,15 @@ def load_config(path: Optional[Union[str, Path]] = None) -> AppConfig:
     if "target_fps" in filtered:
         filtered["target_fps"] = float(filtered["target_fps"])
 
+    for key in ("none_veto_thresh", "min_margin_over_none"):
+        if key in filtered:
+            filtered[key] = float(filtered[key])
+    if "overdue_minutes" in filtered:
+        filtered["overdue_minutes"] = max(0.0, float(filtered["overdue_minutes"]))
+    if "borrower" in filtered:
+        filtered["borrower"] = clean_name(filtered["borrower"] or "")
+    if "recent_borrowers" in filtered:
+        filtered["recent_borrowers"] = [clean_name(n) for n in filtered["recent_borrowers"] or [] if clean_name(n)]
     if "stock" in filtered:
         filtered["stock"] = _stock_counts(filtered["stock"])
 

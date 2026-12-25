@@ -13,13 +13,14 @@ import cv2
 import numpy as np
 
 from src.alignment import BoardAligner, generate_aruco_sheet
+from src.borrowers import clean_name
 from src.camera import CameraStream
 from src.config import AppConfig, load_config, load_stock, load_zones
 from src.detectors import create_detector
 from src.handheld import HAND_NOTE, HAND_SCAN_CONF, HandheldSession, HandPhase, TransactionMode
 from src.logger import EventLogger
 from src.models import DetectionResult, ItemEvent, ItemState, TrackedItemStatus
-from src.palette import EVENT_STYLE
+from src.palette import EVENT_STYLE, format_duration
 from src.paths import (
     DEFAULT_CONFIG_PATH,
     DEMO_REFERENCE,
@@ -282,6 +283,7 @@ def _run_hand_pipeline(
     realtime_file: bool = False,
     target_fps: float = 15.0,
     direction: str = "auto",
+    borrower: str = "",
 ) -> int:
     """Log the tools a person holds up to the camera, without the desktop window."""
     from src.detectors import YOLODetector
@@ -289,8 +291,14 @@ def _run_hand_pipeline(
     if isinstance(source, str) and not is_stream_url(source) and not Path(source).is_file():
         print(f"[HATA] Kaynak dosya bulunamadı: {source}")
         return 1
+    config = load_config(LOCAL_CONFIG_PATH)  # amounts and limits set in the app count here too
     try:
-        detector = YOLODetector(weights_path=yolo_weights, free_placement=True)
+        detector = YOLODetector(
+            weights_path=yolo_weights,
+            free_placement=True,
+            none_veto_thresh=config.none_veto_thresh,
+            min_margin_over_none=config.min_margin_over_none,
+        )
     except ImportError:
         print("[HATA] 'hand' modu için ultralytics gerekli: pip install -r requirements.txt")
         return 1
@@ -301,8 +309,9 @@ def _run_hand_pipeline(
     logger = EventLogger(log_dir=log_dir, session_name="cli_hand")
     session = HandheldSession(
         logger.get_open_borrows(HAND_NOTE),
-        stock=load_stock(load_config(LOCAL_CONFIG_PATH).stock),
+        stock=load_stock(config.stock),
         mode=TransactionMode(direction),
+        borrower=clean_name(borrower, config.recent_borrowers),
     )
     visualizer = FrameVisualizer()
     stream = CameraStream(source=source, target_fps=target_fps, loop_video=False, realtime_file=realtime_file)
@@ -436,6 +445,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             output_video=resolve_path(args.output_video) if args.output_video else None,
             realtime_file=args.realtime,
             direction=args.direction,
+            borrower=args.borrower,
         )
     return _run_pipeline(
         source=src,
@@ -489,6 +499,8 @@ def _cmd_report(args: argparse.Namespace) -> int:
         statuses=statuses,
         target_date=args.date,
         export_markdown=True,
+        overdue_minutes=load_config(LOCAL_CONFIG_PATH).overdue_minutes,
+        units_out=[(display_name(b.class_id), b) for b in logger.get_open_borrows(HAND_NOTE)],
     )
     events = logger.get_recent_events(limit=args.limit)
     logger.close()
@@ -502,11 +514,19 @@ def _cmd_report(args: argparse.Namespace) -> int:
     print(f"  Ortalama Eksik Süresi  : {summary.get('avg_missing_sec', 0.0):.1f} sn")
     print(f"  Dışa Aktarılan Dosya   : {summary.get('report_path', '-')}")
     print("-" * 72)
+    print("  Kimde ne var?")
+    for unit in summary["who_has_what"]:
+        late = "  GECİKTİ" if unit["overdue"] else ""
+        print(f"    {unit['borrower']:<20} {unit['name']:<28} {format_duration(unit['out_sec'])}{late}")
+    if not summary["who_has_what"]:
+        print("    Kayıtlara göre kimsede alet yok.")
+    print("-" * 72)
     if events:
         print(f"  Son {len(events)} olay:")
         for ev in events:
             dur = f"{ev.duration_sec:.1f} sn" if ev.duration_sec is not None else "-"
-            print(f"    [{ev.timestamp.strftime('%Y-%m-%d %H:%M:%S')}] {ev.event_type.value:<13} {ev.item_name} ({dur})")
+            who = f", {ev.borrower}" if ev.borrower else ""
+            print(f"    [{ev.timestamp.strftime('%Y-%m-%d %H:%M:%S')}] {ev.event_type.value:<13} {ev.item_name} ({dur}{who})")
     else:
         print("  (Henüz kayıtlı olay bulunmuyor)")
     print("=" * 72 + "\n")
@@ -557,6 +577,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--direction", choices=[m.value for m in TransactionMode], default="auto",
         help="hand modu: auto (al/iade sırayla), take (hep alış), return (hep iade)",
     )
+    p_run.add_argument("--borrower", default="", help="hand modu: aletleri alan kişi veya masa")
     p_run.add_argument("--no-aruco", action="store_true")
     p_run.add_argument("--no-display", action="store_true")
     p_run.add_argument("--realtime", action="store_true")

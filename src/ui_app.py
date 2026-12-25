@@ -11,7 +11,8 @@ import tkinter as tk
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
+from uuid import uuid4
 
 import customtkinter as ctk
 import cv2
@@ -20,6 +21,7 @@ from PIL import Image, ImageTk
 
 from src import theme
 from src.alignment import BoardAligner
+from src.borrowers import clean_name, is_overdue, remember, units_of, who_has_what
 from src.calibrator import run_calibrator
 from src.camera import CameraStream
 from src.config import AppConfig, load_config, load_stock, load_zones, save_config
@@ -79,7 +81,8 @@ from src.paths import (
     write_image,
 )
 from src.photo_panel import PhotoCheck, PhotoPanel
-from src.stock_panel import DirectionBar, open_stock_dialog, unit_text
+from src.settings_dialog import open_settings
+from src.stock_panel import DirectionBar, PersonBar, open_stock_dialog, shorten, unit_text
 from src.tool_catalog import CLASS_NAMES, display_name
 from src.tracker import InventoryTracker
 from src.visualizer import FrameVisualizer
@@ -213,6 +216,7 @@ class AtolyeTakipApp:
         self._hand: Optional[HandheldSession] = None
         self._stock = load_stock(self.config.stock)
         self._direction = TransactionMode.AUTO
+        self._board_units: Dict[str, BorrowRecord] = {}  # board modes: who took the missing tools
         self._hand_view: Optional[HandView] = None
         self._hand_last: Optional[ItemEvent] = None
         self._hand_loading = False
@@ -330,6 +334,7 @@ class AtolyeTakipApp:
         section("Kayıtlar")
         item("Gün sonu özeti", "report", self._open_summary_modal)
         item("Kayıt klasörünü aç", "folder", self._open_log_dir)
+        item("Ayarlar", "sliders", self._open_settings)
 
     def _build_header(self, main: ctk.CTkFrame) -> None:
         header = ctk.CTkFrame(main, fg_color="transparent")
@@ -381,12 +386,14 @@ class AtolyeTakipApp:
         events.grid_rowconfigure(1, weight=1)
         events.grid_propagate(False)
         theme.label(events, "Son olaylar", 14, bold=True).grid(row=0, column=0, sticky="w", padx=16, pady=(12, 4))
+        self.csv_lbl = theme.label(events, "", 12, color=WARN)
+        self.csv_lbl.grid(row=0, column=0, sticky="e", padx=16, pady=(12, 4))
 
         self.events_tree = ttk.Treeview(
-            events, columns=("time", "item", "event", "duration"), show="tree", style="App.Treeview", selectmode="none"
+            events, columns=("time", "item", "event", "person", "duration"), show="tree", style="App.Treeview", selectmode="none"
         )
         scale = theme.window_scale(self.root)
-        for col, width, stretch in (("time", 90, False), ("item", 140, True), ("event", 100, False), ("duration", 110, False)):
+        for col, width, stretch in (("time", 90, False), ("item", 140, True), ("event", 100, False), ("person", 130, False), ("duration", 130, False)):
             self.events_tree.column(col, width=int(width * scale), minwidth=60, stretch=stretch, anchor="w")
         self.events_tree.column("#0", width=int(24 * scale), minwidth=20, stretch=False)
         self._dots = {color: ImageTk.PhotoImage(theme.dot_image(color, int(9 * scale)), master=self.root)
@@ -409,8 +416,10 @@ class AtolyeTakipApp:
         column.grid_rowconfigure(1, weight=1)
         self.transaction = theme.panel(column)
         self.transaction.grid(row=0, column=0, sticky="ew", pady=(0, 16))
+        self.person_bar = PersonBar(self.transaction, self._set_borrower, self._remember_borrower)
+        self.person_bar.pack(fill="x", padx=14, pady=(10, 14))
+        self.person_bar.show(self.config.borrower, self.config.recent_borrowers)
         self.direction_bar = DirectionBar(self.transaction, self._set_direction)
-        self.direction_bar.pack(fill="x", padx=14, pady=(10, 14))
 
         inv = theme.panel(column)
         inv.grid(row=1, column=0, sticky="nsew")
@@ -501,12 +510,12 @@ class AtolyeTakipApp:
             self.board_tools.pack_forget()
             self.hand_tools.pack(fill="x")
             self.hand_card.grid(row=1, column=0, sticky="ew", pady=(16, 0))
-            self.transaction.grid()
+            self.direction_bar.pack(fill="x", padx=14, pady=(0, 14))
         else:
             self.hand_tools.pack_forget()
             self.board_tools.pack(fill="x")
             self.hand_card.grid_remove()
-            self.transaction.grid_remove()
+            self.direction_bar.pack_forget()
         self.mode_menu.set(MODE_LABELS.get(self.config.detector_mode, self.config.detector_mode))
 
     def _load_hand_assets(self) -> None:
@@ -524,7 +533,7 @@ class AtolyeTakipApp:
         self._show_source()
 
     def _new_session(self, borrowed: List[BorrowRecord]) -> HandheldSession:
-        return HandheldSession(borrowed, stock=self._stock, mode=self._direction)
+        return HandheldSession(borrowed, stock=self._stock, mode=self._direction, borrower=self.config.borrower)
 
     def _hand_statuses(self) -> Dict[str, TrackedItemStatus]:
         """The tool list in the same form the board modes use, so reports and checks work for both."""
@@ -552,6 +561,7 @@ class AtolyeTakipApp:
             return_confirm_sec=self.config.return_confirm_sec,
         )
         with self._lock:
+            self._board_units = {}
             self._latest_statuses = self.tracker.get_all_statuses()
             self._latest_detections = {}
             self._measured_at = None
@@ -687,6 +697,7 @@ class AtolyeTakipApp:
                     detections = self.detector.detect(aligned_frame)
                     raw_dets = getattr(self.detector, "last_raw_detections", None)
                     statuses, events = self.tracker.update(detections, now=now_dt)
+                    self._add_borrowers(statuses, events)
                 except Exception as exc:
                     error = f"Algılama hatası: {exc}"
             if events:
@@ -727,6 +738,20 @@ class AtolyeTakipApp:
             if sleep_for > 0.002:
                 time.sleep(min(sleep_for, 0.05))
 
+    def _add_borrowers(self, statuses: Dict[str, TrackedItemStatus], events: List[ItemEvent]) -> None:
+        """Board modes: a tool taken now goes to the selected person, a returned one comes from whoever took it."""
+        for ev in events:
+            if ev.event_type == EventType.TAKEN:
+                unit = BorrowRecord(uuid4().hex[:12], ev.item_id, ev.timestamp, self.config.borrower)
+                self._board_units[ev.item_id] = unit
+            else:
+                unit = self._board_units.pop(ev.item_id, None)
+            if unit is not None:
+                ev.borrower, ev.record_id = unit.borrower, unit.record_id
+        for item_id, unit in self._board_units.items():
+            if item_id in statuses:
+                statuses[item_id].units_out = [unit]
+
     # --- "Elimdeki alet" -------------------------------------------------------
 
     def _load_hand_detector(self) -> YOLODetector:
@@ -734,7 +759,12 @@ class AtolyeTakipApp:
             if not isinstance(self.detector, YOLODetector):
                 self._hand_loading = True
                 try:
-                    detector = YOLODetector(weights_path=self.config.yolo_weights, free_placement=True)
+                    detector = YOLODetector(
+                        weights_path=self.config.yolo_weights,
+                        free_placement=True,
+                        none_veto_thresh=self.config.none_veto_thresh,
+                        min_margin_over_none=self.config.min_margin_over_none,
+                    )
                     detector.scan(np.zeros((360, 640, 3), np.uint8))  # the first run is slow, get it over with
                     self.detector = detector
                 except ImportError as exc:
@@ -873,6 +903,27 @@ class AtolyeTakipApp:
         with self._lock:
             if self._hand is not None:
                 self._hand.mode = mode
+
+    def _set_borrower(self, name: str) -> None:
+        """Called on every key, so the name counts even if Enter was never pressed."""
+        self.config.borrower = clean_name(name, self.config.recent_borrowers)
+        with self._lock:
+            if self._hand is not None:
+                self._hand.borrower = self.config.borrower
+
+    def _remember_borrower(self) -> None:
+        recent = remember(self.config.borrower, self.config.recent_borrowers)
+        self.person_bar.show(self.config.borrower, recent)
+        if recent != self.config.recent_borrowers:
+            self.config.recent_borrowers = recent
+        self._save_settings()
+
+    def _open_settings(self) -> None:
+        def save(overdue_minutes: float) -> None:
+            self.config.overdue_minutes = overdue_minutes
+            self._save_settings()
+
+        open_settings(self.root, self.config, save)
 
     def _set_stock(self, class_id: str, count: int) -> None:
         shipped = load_stock()
@@ -1096,6 +1147,8 @@ class AtolyeTakipApp:
         self._redraw_canvas()
         self._refresh_inventory(statuses, detections, measured)
         self._refresh_events(events)
+        waiting = self.logger.csv_waiting
+        self._set_text(self.csv_lbl, f"{waiting[0]} Excel'de açık, kapanınca güncellenir" if waiting else "", WARN)
         self._after_id = self.root.after(40, self._ui_tick)
 
     def _no_signal(self) -> bool:
@@ -1128,7 +1181,11 @@ class AtolyeTakipApp:
     def _refresh_inventory(
         self, statuses: Dict[str, TrackedItemStatus], detections: Dict[str, DetectionResult], measured: bool
     ) -> None:
-        total = len(statuses)
+        total, now = len(statuses), datetime.now()
+        overdue = {
+            i: sum(is_overdue(u, now, self.config.overdue_minutes) for u in st.units_out) for i, st in statuses.items()
+        }
+        late = sum(overdue.values())
         missing = [s for s in statuses.values() if s.missing_since is not None]
         if not total:
             self._set_text(self.count_lbl, "0 alet", TEXT)
@@ -1140,15 +1197,16 @@ class AtolyeTakipApp:
             units = sum(s.stock_count for s in statuses.values())
             out = sum(len(s.units_out) for s in statuses.values())
             self._set_text(self.count_lbl, f"{out} dışarıda" if out else "Hepsi yerinde", WARN if out else TEXT)
-            self._set_text(self.count_sub, f"{units} adedin {units - out} tanesi yerinde", MUTED)
+            in_place = f"{units} adedin {units - out} tanesi yerinde"
+            self._set_text(self.count_sub, f"{late} alet gecikti, {in_place}" if late else in_place, BAD if late else MUTED)
         elif missing:
             self._set_text(self.count_lbl, f"{len(missing)} eksik", BAD)
-            self._set_text(self.count_sub, f"{total} aletin {total - len(missing)} tanesi yerinde", MUTED)
+            in_place = f"{total} aletin {total - len(missing)} tanesi yerinde"
+            self._set_text(self.count_sub, f"{late} alet gecikti, {in_place}" if late else in_place, BAD if late else MUTED)
         else:
             self._set_text(self.count_lbl, "Tamam", TEXT)
             self._set_text(self.count_sub, f"{total} aletin hepsi yerinde", MUTED)
 
-        now = datetime.now()
         for item_id, st in statuses.items():
             row = self._rows.get(item_id)
             if row is None:
@@ -1158,9 +1216,13 @@ class AtolyeTakipApp:
                 continue
             color, text = STATE_STYLE[st.state]
             if self._hand_mode:
-                color, text = WARN if st.units_out else LINE, unit_text(st, now)
+                color, text = WARN if st.units_out else LINE, unit_text(st, now, overdue[item_id])
             elif st.state == ItemState.MISSING and st.missing_since:
-                text = f"{text}, {format_duration((now - st.missing_since).total_seconds())}"
+                who = st.units_out[0].borrower if st.units_out else ""
+                text = "Gecikti" if overdue[item_id] else text
+                text += f", {format_duration((now - st.missing_since).total_seconds())}" + (f", {shorten(who, 16)}" if who else "")
+            if overdue[item_id]:
+                color = BAD
             score = detections[item_id].present_score if item_id in detections else st.confidence
             pending = st.state in (ItemState.SUSPECT_MISSING, ItemState.SUSPECT_RETURNED)
             row.show(
@@ -1168,20 +1230,20 @@ class AtolyeTakipApp:
                 text,
                 MUTED if st.state == ItemState.PRESENT else color,
                 f"%{round(score * 100)}" if st.state == ItemState.PRESENT and not self._hand_mode else "",
-                "transparent" if st.missing_since is None else OUT_BG if self._hand_mode else BAD_BG,
+                "transparent" if st.missing_since is None else OUT_BG if self._hand_mode and not overdue[item_id] else BAD_BG,
                 round(st.pending_progress, 2) if pending else None,
             )
 
         order = [i for i in self._rows if i in statuses]
         if measured:
-            order.sort(key=lambda i: statuses[i].missing_since is None)  # stable: missing tools first
+            order.sort(key=lambda i: (not overdue[i], statuses[i].missing_since is None))  # stable: late, missing, rest
         if order != self._row_order:
             self._row_order = order
             for idx, item_id in enumerate(order):
                 self._rows[item_id].grid(row=idx, column=0, sticky="ew", pady=1)
 
         if self._hand_mode:
-            key = tuple(WARN if s.missing_since else LINE for s in statuses.values())
+            key = tuple(BAD if overdue[i] else WARN if s.missing_since else LINE for i, s in statuses.items())
         else:
             key = tuple(STATE_STYLE[s.state][0] if measured else LINE for s in statuses.values())
         if key != self._strip_key:
@@ -1213,7 +1275,9 @@ class AtolyeTakipApp:
                 "",
                 "end",
                 image=self._dots[WARN if self._hand_mode and ev.event_type == EventType.TAKEN else EVENT_STYLE[ev.event_type][0]],
-                values=(ev.timestamp.strftime(fmt), ev.item_name, EVENT_STYLE[ev.event_type][1], duration),
+                values=(
+                    ev.timestamp.strftime(fmt), ev.item_name, EVENT_STYLE[ev.event_type][1], shorten(ev.borrower, 18), duration
+                ),
             )
         if events:
             self.events_empty.grid_remove()
@@ -1415,7 +1479,10 @@ class AtolyeTakipApp:
 
     # --- Reports -------------------------------------------------------------
 
-    def _table(self, parent: ctk.CTkBaseClass, columns: List[tuple], rows: List[tuple]) -> ttk.Treeview:
+    def _table(
+        self, parent: ctk.CTkBaseClass, columns: List[tuple], rows: List[tuple], late: Sequence[bool] = ()
+    ) -> ttk.Treeview:
+        """`late` marks the rows that are written in the warning colour."""
         scale = theme.window_scale(self.root)
         tree = ttk.Treeview(
             parent, columns=[c[0] for c in columns], show="headings", style="App.Treeview",
@@ -1424,9 +1491,20 @@ class AtolyeTakipApp:
         for name, width in columns:
             tree.heading(name, text=name, anchor="w")
             tree.column(name, width=int(width * scale), anchor="w")
-        for row in rows:
-            tree.insert("", "end", values=row)
+        tree.tag_configure("late", foreground=BAD)
+        for i, row in enumerate(rows):
+            tree.insert("", "end", values=row, tags=("late",) if i < len(late) and late[i] else ())
         return tree
+
+    def _who_table(self, parent: ctk.CTkBaseClass, who: List[Dict[str, Any]]) -> ttk.Treeview:
+        """ "Kimde ne var?": one row per unit that is out."""
+        rows = [
+            (shorten(u["borrower"], 22), u["name"], f"{datetime.fromisoformat(u['taken_at']):%d.%m %H:%M}",
+             format_duration(u["out_sec"]) + (", gecikti" if u["overdue"] else ""))
+            for u in who
+        ]
+        columns = [("Kişi / masa", 140), ("Alet", 190), ("Alındı", 100), ("Geçen süre", 150)]
+        return self._table(parent, columns, rows, [u["overdue"] for u in who])
 
     def _open_check_modal(self) -> None:
         with self._lock:
@@ -1441,19 +1519,21 @@ class AtolyeTakipApp:
         # missing_since also covers missing tools whose zone is momentarily blocked by a hand
         missing = [s for s in statuses.values() if s.missing_since is not None]
         now = datetime.now()
+        who = who_has_what(units_of(missing), now, self.config.overdue_minutes)
+        amount, late = max(len(who), len(missing)), sum(u["overdue"] for u in who)
         saved_as = ""
         try:
             saved_as = f"Kaydedildi: {self.logger.log_check_snapshot(missing, now=now).name}"
         except Exception as exc:
             messagebox.showwarning("Kontrol kaydedilemedi", str(exc), parent=self.root)
 
-        dlg = theme.dialog(self.root, "Kontrol sonucu", 540, 420 if missing else 240)
-        color, background = (OK, OK_BG) if not missing else (WARN, OUT_BG) if self._hand_mode else (BAD, BAD_BG)
+        dlg = theme.dialog(self.root, "Kontrol sonucu", 640, 440 if missing else 240)
+        color, background = (OK, OK_BG) if not missing else (WARN, OUT_BG) if self._hand_mode and not late else (BAD, BAD_BG)
         head = ctk.CTkFrame(dlg, fg_color=background, corner_radius=12)
         head.pack(fill="x", padx=20, pady=(20, 12))
-        title = f"{len(missing)} alet eksik" if missing else "Tüm aletler yerinde"
-        if missing and self._hand_mode:
-            title = f"{len(missing)} alet dışarıda"
+        title = f"{amount} alet {'dışarıda' if self._hand_mode else 'eksik'}" if missing else "Tüm aletler yerinde"
+        if late:
+            title += f", {late} tanesi gecikti"
         theme.label(head, title, 20, bold=True, color=color).pack(anchor="w", padx=18, pady=(14, 0))
         when = now.strftime("%d.%m.%Y %H:%M:%S")
         if not self._running and not self._hand_mode:
@@ -1468,25 +1548,22 @@ class AtolyeTakipApp:
         if missing:
             body = theme.panel(dlg)
             body.pack(fill="both", expand=True, padx=20, pady=(0, 14))
-            rows = [
-                (s.name, s.missing_since.strftime("%H:%M:%S"), format_duration((now - s.missing_since).total_seconds()))
-                for s in missing
-            ]
-            self._table(body, [("Alet", 220), ("Alındığı saat", 120), ("Geçen süre", 120)], rows).pack(
-                fill="both", expand=True, padx=10, pady=10
-            )
+            self._who_table(body, who).pack(fill="both", expand=True, padx=10, pady=10)
 
     def _open_summary_modal(self) -> None:
         with self._lock:
             statuses = dict(self._latest_statuses)
         try:
-            summary = self.logger.generate_daily_summary(statuses, export_markdown=True)
+            summary = self.logger.generate_daily_summary(
+                statuses, export_markdown=True, overdue_minutes=self.config.overdue_minutes
+            )
         except Exception as exc:
             messagebox.showerror("Özet oluşturulamadı", str(exc), parent=self.root)
             return
 
         used = summary["most_used_items"]
-        dlg = theme.dialog(self.root, "Gün sonu özeti", 680, 540)
+        who = summary["who_has_what"]
+        dlg = theme.dialog(self.root, "Gün sonu özeti", 700, 640 if who else 540)
         day = datetime.strptime(summary["date"], "%Y-%m-%d").strftime("%d.%m.%Y")
         theme.label(dlg, f"Gün sonu özeti, {day}", 18, bold=True).pack(anchor="w", padx=24, pady=(22, 14))
 
@@ -1513,8 +1590,14 @@ class AtolyeTakipApp:
         theme.button(foot, "Kapat", dlg.destroy, width=90).pack(side="right")
         theme.button(foot, "Klasörü aç", self._open_log_dir, icon="folder", width=120).pack(side="right", padx=(0, 10))
 
+        if who:
+            holders = theme.panel(dlg)
+            holders.pack(fill="both", expand=True, padx=24, pady=(14, 0))
+            theme.label(holders, "Kimde ne var?", 14, bold=True).pack(anchor="w", padx=14, pady=(10, 0))
+            self._who_table(holders, who).pack(fill="both", expand=True, padx=10, pady=(4, 10))
         body = theme.panel(dlg)
         body.pack(fill="both", expand=True, padx=24, pady=14)
+        theme.label(body, "Bugün kullanılanlar", 14, bold=True).pack(anchor="w", padx=14, pady=(10, 0))
         if used:
             rows = [
                 (u["item_name"], u["taken_count"], u["returned_count"], format_duration(u["total_missing_sec"]))

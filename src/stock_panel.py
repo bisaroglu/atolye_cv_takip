@@ -22,16 +22,16 @@ DIRECTION_LABELS: Dict[TransactionMode, str] = {
 MAX_STOCK = 99
 
 
-def unit_text(status: TrackedItemStatus, now: datetime) -> str:
-    """Second line of a tool in the list: "2 / 4 dışarıda, 12 dk 03 sn" or "Yerinde"."""
+def unit_text(status: TrackedItemStatus, now: datetime, late: int = 0) -> str:
+    """Second line of a tool in the list: "2 / 4 dışarıda, 12 dk 03 sn" or "Yerinde". `late` units are overdue."""
     out, stock = status.units_out, status.stock_count
     if not out:
         return "Yerinde" if stock == 1 else f"Yerinde, {stock} adet"
     since = format_duration((now - out[0].taken_at).total_seconds())
     if stock > 1:
-        return f"{len(out)} / {stock} dışarıda, {since}"
+        return f"{len(out)} / {stock} dışarıda, " + (f"{late} gecikti, " if late else "") + since
     who = out[0].borrower
-    return f"Dışarıda, {since}" + (f", {shorten(who, 16)}" if who else "")
+    return f"{'Gecikti' if late else 'Dışarıda'}, {since}" + (f", {shorten(who, 16)}" if who else "")
 
 
 def shorten(text: str, limit: int) -> str:
@@ -56,6 +56,41 @@ class DirectionBar(ctk.CTkFrame):
 
     def show(self, mode: TransactionMode) -> None:
         self.segments.set(DIRECTION_LABELS[mode])
+
+
+class PersonBar(ctk.CTkFrame):
+    """Who takes the next tool: type a name or pick a recent one."""
+
+    NOBODY = "Kişi yok"
+
+    def __init__(self, parent: Any, on_name: Callable[[str], None], on_done: Callable[[], None]) -> None:
+        super().__init__(parent, fg_color="transparent")
+        self._on_name, self._on_done = on_name, on_done
+        self.grid_columnconfigure(0, weight=1)
+        theme.label(self, "Kişi / masa", 12, color=MUTED).grid(row=0, column=0, sticky="w")
+        self.box = ctk.CTkComboBox(
+            self, values=[], command=self._picked, height=36, corner_radius=8, border_width=1, font=theme.font(14, True),
+            fg_color=BG, border_color=LINE, button_color=RAISED, button_hover_color=HOVER, text_color=TEXT,
+            dropdown_fg_color=RAISED, dropdown_hover_color=HOVER, dropdown_text_color=TEXT, dropdown_font=theme.font(13),
+        )
+        self.box.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        self.box.bind("<KeyRelease>", lambda _e: self._on_name(self.box.get()))
+        self.box.bind("<Return>", self._entered)
+        self.box.bind("<FocusOut>", lambda _e: self._on_done())
+
+    def _entered(self, _event: object) -> None:
+        self._on_name(self.box.get())
+        self._on_done()
+        self.winfo_toplevel().focus_set()
+
+    def _picked(self, name: str) -> None:
+        self._on_name("" if name == self.NOBODY else name)
+        self._on_done()
+
+    def show(self, name: str, recent: List[str]) -> None:
+        self.box.configure(values=[*recent, self.NOBODY])
+        if self.box.get() != name:
+            self.box.set(name)
 
 
 def open_stock_dialog(
