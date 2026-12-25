@@ -21,7 +21,7 @@ Bu belge, Ar-Ge dersi sunumu için akış önerisini, canlı demo kontrol listes
 - [ ] Sunum öncesi `python main.py demo --headless` test edilip `data/logs/` altında güncel CSV + Markdown rapor üretildiği doğrulandı.
 - [ ] Canlı telefon kamerası gösterilecekse:
   - Telefon %80+ şarjlı,
-  - Aynı Wi-Fi / hotspot aktif ve `Test-NetConnection -Port 8080` başarılı,
+  - Aynı Wi-Fi / hotspot aktif ve `python -m src.vision.stream_check <telefon adresi>` "Kamera hazır" diyor,
   - ArUco işaretçiler kadrajda net,
   - Yedek plan: ağ koparsa anında `python main.py` içinde demo videosuna (`data/demo/mta_demo_scenario.mp4`) geçilecek.
 - [ ] `python -m unittest discover -s tests -v` çıktısı ekran görüntüsü veya canlı komut olarak gösterilmeye hazır.
@@ -34,7 +34,7 @@ Bu belge, Ar-Ge dersi sunumu için akış önerisini, canlı demo kontrol listes
 - Faz-1 yalnızca **bilgisayar ve telefon kamerası** (veya USB webcam) ile çalışır; bağımsız enerji/kutu/ekran donanımı sonraki fazdır.
 - En yüksek kararlılık **sabit kamera açısı** ve **makul tutarlılıkta ışık** altında elde edilir.
 - ROI modu yalnızca *var/yok* bilgisini izler; aynı yuvaya benzer renk ve boyutta başka bir nesne konduğunu ayırt etmekte zorlanabilir. `hybrid`/`yolo` modu sınıf bilgisini ekler.
-- "Elimdeki alet" modu aynı türden iki aleti (ör. iki özdeş tornavida) birbirinden ayırt edemez. Tek tek takip için alete işaret gerekir.
+- "Elimdeki alet" modu aynı türden iki aleti (ör. iki özdeş tornavida) birbirinden ayırt edemez. Kaç tanesinin dışarıda ve kimde olduğunu sayar, hangisinin geri geldiğini bilemez. Tek tek takip için alete işaret gerekir.
 - Eğitim verisinde aletlerin elde çekilmiş gerçek fotoğrafı yoktur; elde tutma görüntüleri yapay üretilmiştir. Ölçülen başarı `README.md` içindedir.
 - Yoğun ve uzun süreli örtülmelerde (örn. bir kişinin alet panosunun önünde 10+ saniye durması) sistem yanlış alarm üretmek yerine `OCCLUDED` modunda bekler; bu bilinçli bir tasarım tercihidir.
 
@@ -67,8 +67,13 @@ Atölyeye kalıcı ve bilgisayarsız kurulacak bağımsız ürün prototipi içi
 | **Görsel / İşitsel Uyarı** | Yerel **buzzer + RGB LED** (veya GPIO röle çıkışı) | "Kontrol Et" anında veya uzun süreli eksikte fiziksel uyarı |
 | **Muhafaza Kutusu** | **IP54** toz/sıçrama korumalı endüstriyel kutu, pasif soğutucu + filtreli fan | Atölye tozu, talaş ve lehim dumanına karşı dayanıklılık |
 
+### Faz-2 İçin Hazır Olanlar
+- Yerel gösterge ve buzzer: `src/firmware/display_serial.ino` ve `src/hardware_bridge.py` (ESP32 ve Arduino Uno için derlendi, gerçek kartta denenecek),
+- Telefondan anlık eksik listesi: `python main.py web`,
+- Kimin aldığını kaydetme: **Kişi / masa** seçici,
+- ONNX Runtime ile CPU hızlandırma: `scripts/export_onnx.py`.
+
 ### Faz-2 Yazılım Genişlemeleri
 - `systemd` servisi ile elektrik kesintisi sonrası otomatik açılış ve kurtarma,
-- Yerel web kontrol paneli / REST API (mobil telefondan anlık eksik listesi),
-- Opsiyonel QR/RFID kart okuyucu ile *kimin aldığını* kaydetme,
-- Gerçek saha verisiyle eğitilmiş `mta_best.pt` modelinin ONNX/TensorRT hızlandırmasıyla dağıtımı.
+- Opsiyonel QR/RFID kart okuyucu ile kişinin elle seçilmeden tanınması,
+- Jetson üzerinde TensorRT hızlandırması.

@@ -12,6 +12,26 @@ source: 0
 detector_mode: "hand"
 yolo_weights: "models/mta_best.pt"
 
+# Modelleri çalıştıran motor: auto, torch veya onnx (scripts/export_onnx.py dosyaları üretir)
+runtime: "auto"
+
+# "Alet değil" vetosu: el, yüz ve arka plan alet sanılmasın (src/detectors/tool_classifier.py)
+none_veto_thresh: 0.5
+min_margin_over_none: -0.2
+
+# Bu kadar dakikadan uzun dışarıda kalan alet kırmızı olur, 0 kapatır
+overdue_minutes: 120
+
+# Kısa sesler (yalnızca Windows)
+sound: true
+
+# Düzeltilen aletlerin yakın plan resmini eğitim için sakla
+save_feedback: true
+feedback_dir: "data/feedback_captures"
+
+# Küçük ESP32 / Arduino ekranı: boş, auto veya COM3 gibi bir port (src/hardware_bridge.py)
+serial_port: ""
+
 # Pano modları için: bölgeler ve bütün aletler yerindeyken çekilmiş referans görüntü
 zones_path: "configs/demo_zones.json"
 reference_path: "data/demo/mta_reference.png"

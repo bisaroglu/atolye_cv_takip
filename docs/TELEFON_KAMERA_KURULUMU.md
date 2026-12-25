@@ -61,7 +61,11 @@ Sanal USB webcam sürücüsü tercih ederseniz gecikme ve kablosuz kopma riski d
 ## 4. Ağ, Hotspot ve Güvenlik Duvarı İpuçları
 
 - **Kurumsal / Okul Wi-Fi (AP Isolation):** Bazı okul ağları cihazların birbirini görmesini engeller. Bağlantı zaman aşımına uğrarsa **telefondan Mobil Erişim Noktası (Hotspot)** açıp bilgisayarı doğrudan telefona bağlayın — en hızlı ve sorunsuz saha yöntemidir.
-- **Hızlı bağlantı testi:** Tarayıcıda `http://<TELEFON_IP>:8080/shot.jpg` adresini açın. Görüntü geliyorsa ağ hazırdır.
+- **Hızlı bağlantı testi:** Aşağıdaki komut yayını 5 saniye izler, çözünürlük, kare hızı ve gecikmeyi yazar, sorun varsa çözümünü söyler:
+  ```powershell
+  python -m src.vision.stream_check 192.168.1.42:8080
+  ```
+- **Tarayıcıyla test:** Tarayıcıda `http://<TELEFON_IP>:8080/shot.jpg` adresini açın. Görüntü geliyorsa ağ hazırdır.
 - **Windows Güvenlik Duvarı / Port kontrolü:**
   ```powershell
   Test-NetConnection -ComputerName 192.168.1.42 -Port 8080

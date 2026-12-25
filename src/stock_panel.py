@@ -31,7 +31,7 @@ def unit_text(status: TrackedItemStatus, now: datetime, late: int = 0) -> str:
     if stock > 1:
         return f"{len(out)} / {stock} dışarıda, " + (f"{late} gecikti, " if late else "") + since
     who = out[0].borrower
-    return f"{'Gecikti' if late else 'Dışarıda'}, {since}" + (f", {shorten(who, 16)}" if who else "")
+    return f"{'Gecikti' if late else 'Dışarıda'}, {since}" + (f", {shorten(who, 13)}" if who else "")
 
 
 def shorten(text: str, limit: int) -> str:

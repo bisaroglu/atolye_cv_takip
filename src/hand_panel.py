@@ -50,9 +50,9 @@ class HandCard(ctk.CTkFrame):
 
         self.picture = ctk.CTkLabel(self, text="", width=112, height=112)
         self.picture.grid(row=0, column=0, rowspan=3, padx=(14, 6), pady=10)
-        self.title = theme.label(self, "", 26, bold=True)
+        self.title = theme.label(self, "", 26, bold=True, justify="left")
         self.title.grid(row=0, column=1, sticky="sw", padx=(8, 12), pady=(16, 0))
-        self.detail = theme.label(self, "", 15, color=MUTED)
+        self.detail = theme.label(self, "", 15, color=MUTED, justify="left")
         self.detail.grid(row=1, column=1, sticky="nw", padx=(8, 12), pady=(2, 0))
         self.bar = ctk.CTkProgressBar(self, height=5, corner_radius=3, fg_color=LINE, progress_color=BUSY)
 

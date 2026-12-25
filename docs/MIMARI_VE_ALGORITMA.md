@@ -130,20 +130,34 @@ stateDiagram-v2
 
 ## 6. "Elimdeki Alet" Modu (`src/handheld.py`)
 
-Bu modda pano, bölge ve hizalama yoktur. `YOLODetector.scan()` her karede önce aletin yerini bulur (`mta_best.pt`, tek sınıf), sonra o bölgeyi tam çözünürlükten kesip hangi alet olduğunu olasılıklarıyla listeler (`mta_classifier.pt`, 46 alet + "alet değil"). Kararı `HandheldSession` verir:
+Bu modda pano, bölge ve hizalama yoktur. `YOLODetector.scan()` her karede önce aletin yerini bulur (`mta_best.pt`, tek sınıf), sonra o bölgeyi tam çözünürlükten kesip hangi alet olduğunu olasılıklarıyla listeler (`mta_classifier.pt`, 46 alet + "alet değil"). "Alet değil" sütunu sırasıyla değil **adıyla** bulunur ve maskelenir. Bir kutu, `p(alet değil) ≥ none_veto_thresh` (0.50) ise ya da en güçlü alet "alet değil"den `min_margin_over_none` kadar önde değilse aday olmaz. Kararı `HandheldSession` verir:
 
 1. **Arka plan:** İlk 1.5 saniyede görünen aletler ve bir yerde 8 saniye kıpırdamadan duran aletler arka plandır, kayıt üretmez. Kamera kayarsa yerinde duran aletler yeni konumlarıyla yeniden öğrenilir.
 2. **Kanıt toplama:** Son 1.5 saniyedeki algılamalar sınıf bazında güven puanlarıyla toplanır. Kayıt için süre ≥ 1 sn, ortalama güven ≥ 0.55, kazanan sınıfın payı ≥ %80 ve karelerin en az %60'ında görülme şartı aranır.
 3. **Emin değilse sorma:** 2.5 saniyede bu şartlar sağlanmazsa en güçlü adaylar kullanıcıya sorulur, kendiliğinden kayıt düşülmez.
-4. **Kayıt:** Alet dışarıda değilse `ALINDI`, dışarıdaysa `GERI_KONDU` olayı yazılır. Dışarıdaki aletler SQLite kaydından okunur, bu yüzden uygulama kapanıp açılınca da hatırlanır.
+4. **Kayıt:** Dışarıdaki her adet bir `BorrowRecord`'dur (`record_id`, `class_id`, `taken_at`, `borrower`). İşlem yönü Otomatik iken hiç adet dışarıda değilse `ALINDI`, bütün adetler dışarıdaysa `GERI_KONDU` yazılır. Bir kısmı dışarıdaysa yön kullanıcıya sorulur, çünkü ikinci kişi aynı tip aleti alıyor olabilir. Alış ve İade seçiliyken hep o yönde yazılır. İadede önce aynı kişinin, yoksa en uzun süredir dışarıda olan adedin kaydı kapanır. Dışarıdaki aletler SQLite kaydından okunur, bu yüzden uygulama kapanıp açılınca da hatırlanır.
 5. **Tekrar koruması:** Aynı alet 5 saniyeden kısa süre kaybolup dönerse aynı gösterim sayılır.
 
 Eşikler `HandSettings` içindedir. Görüntü kamera hızında akar, tanıma ayrı bir iş parçacığında en yeni kare üzerinde çalışır.
+
+**Hız:** `AnswerMemory` (`src/detectors/reuse.py`) arka planda duran ve pikselleri değişmeyen kutuların önceki cevabını korur, 2. aşamaya yalnızca yeni ve değişen kutular gider. `python scripts/export_onnx.py` ile üretilen `.onnx` dosyaları ve `onnxruntime` varsa modeller onunla çalışır (`runtime: auto`).
+
+**Donmuş yayın:** Gerçek bir kamera iki kez tıpatıp aynı kareyi vermez. `CameraStream` 5 saniye boyunca aynı kare gelirse kullanıcıyı uyarır ve yeniden bağlanır. Windows'ta açılmayan veya görüntü vermeyen webcam DirectShow ile yeniden denenir.
 
 ---
 
 ## 7. Kayıt ve Raporlama (`src/logger.py`)
 
 - **CSV:** `data/logs/events_YYYY-MM-DD.csv` dosyası **UTF-8-SIG** (BOM'lu) kodlamayla yazılır; Microsoft Excel Türkçe karakterleri (`ğ, ü, ş, ı, ö, ç, İ`) doğrudan doğru açar.
-- **SQLite:** `data/logs/inventory.db` içinde parametreli sorgularla `events` ve `check_snapshots` tablolarına yazılır.
+- **SQLite:** `data/logs/inventory.db` içinde parametreli sorgularla `events` ve `check_snapshots` tablolarına yazılır. `journal_mode=WAL` ve `synchronous=NORMAL` kullanılır. Eski veritabanlarına `borrower` ve `record_id` sütunları açılışta eklenir.
+- **Atomik CSV:** Silinen bir kaydın CSV'si geçici dosyaya yazılıp `os.replace()` ile değiştirilir, elektrik kesilse de yarım dosya kalmaz. Dosya Excel'de açıksa değişiklik bekletilir ve kapanınca yazılır.
 - **Gün Sonu Özeti:** `daily_summary_YYYY-MM-DD.md` ve eşlik eden JSON raporu toplam malzeme, anlık eksik, alınan/geri konan olay sayısı, ortalama eksik süresi ve en çok kullanılan ekipmanları özetler.
+- **Kimde ne var?:** Rapor, dışarıdaki her adedi kişisi, süresi ve gecikme bilgisiyle listeler (`src/borrowers.py`).
+
+---
+
+## 8. Dışarıya Açılan Uçlar
+
+- **Web panosu (`src/web_panel.py`):** `python main.py web` stdlib `http.server` ile tek sayfa ve `/api/state` JSON adresi sunar. Veritabanını `mode=ro` ile açar, yalnızca GET ve HEAD kabul eder.
+- **Seri ekran (`src/hardware_bridge.py`, `src/firmware/display_serial.ino`):** 115200 baud, satır başına bir JSON: `{"out":2,"last":"DeWalt Matkap","event":"ALINDI"}`. Durum 5 saniyede bir boş `event` ile tekrarlanır. Böylece sonradan takılan ekran doğru sayıyı gösterir, 15 saniye satır gelmezse "Bağlantı yok" yazar. Köprü kendi iş parçacığında çalışır, kablo çıkınca yeniden bağlanır.
+- **Kamera testi (`src/vision/stream_check.py`):** Çözünürlük, kare hızı, ağ gecikmesi, ilk kare süresi ve en uzun duraksamayı ölçer, sorunu ve çözümünü yazar. Çıkış kodu 0 hazır, 1 düzeltilecek şey var, 2 görüntü yok.

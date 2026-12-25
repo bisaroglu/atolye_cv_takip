@@ -414,8 +414,11 @@ class AtolyeTakipApp:
             events, columns=("time", "item", "event", "person", "duration"), show="tree", style="App.Treeview", selectmode="none"
         )
         scale = theme.window_scale(self.root)
-        for col, width, stretch in (("time", 90, False), ("item", 140, True), ("event", 100, False), ("person", 130, False), ("duration", 130, False)):
-            self.events_tree.column(col, width=int(width * scale), minwidth=60, stretch=stretch, anchor="w")
+        # In a narrow window the tool name keeps its room and the duration at the end is cut off first
+        for col, width, least in (("time", 88, 88), ("item", 170, 150), ("event", 96, 96), ("person", 130, 80), ("duration", 130, 130)):
+            self.events_tree.column(
+                col, width=int(width * scale), minwidth=int(least * scale), stretch=least < width, anchor="w"
+            )
         self.events_tree.column("#0", width=int(24 * scale), minwidth=20, stretch=False)
         self._dots = {color: ImageTk.PhotoImage(theme.dot_image(color, int(9 * scale)), master=self.root)
                       for color in (OK, WARN, BAD)}
