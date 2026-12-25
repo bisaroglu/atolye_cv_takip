@@ -8,7 +8,7 @@ of the full-size frame.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, List, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -34,6 +34,15 @@ def crop_square(image: np.ndarray, center: Tuple[float, float], side: float, siz
     return cv2.warpAffine(part, matrix, (size, size), flags=cv2.INTER_LINEAR, borderValue=(114, 114, 114))
 
 
+def split_columns(class_names: Sequence[str]) -> Tuple[List[int], Optional[int]]:
+    """Columns of the tools and the column of NONE_CLASS (None if the model has no such class).
+
+    Looked up by name, because the order of the classes depends on how the model was trained.
+    """
+    none = class_names.index(NONE_CLASS) if NONE_CLASS in class_names else None
+    return [i for i in range(len(class_names)) if i != none], none
+
+
 class ToolClassifier:
     def __init__(self, weights_path: Path) -> None:
         if not weights_path.is_file():
@@ -43,6 +52,7 @@ class ToolClassifier:
         self._model: Any = YOLO(str(weights_path))
         names = self._model.names
         self.class_names: List[str] = [names[i] for i in range(len(names))]
+        self.tool_columns, self.none_column = split_columns(self.class_names)
 
     def classify(self, frame_bgr: np.ndarray, boxes: Sequence[Tuple[float, float, float, float]]) -> np.ndarray:
         """Probabilities per (x, y, w, h) box, one column per entry of `class_names`."""

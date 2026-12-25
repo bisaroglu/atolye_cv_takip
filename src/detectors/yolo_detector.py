@@ -19,7 +19,7 @@ os.environ.setdefault(
 import numpy as np
 
 from src.detectors.base import BaseDetector
-from src.detectors.tool_classifier import NONE_CLASS, ToolClassifier
+from src.detectors.tool_classifier import ToolClassifier
 from src.models import DetectionResult, ZoneSpec
 from src.paths import resolve_path
 from src.tool_catalog import display_name
@@ -29,6 +29,10 @@ CLASSIFIER_FILE = "mta_classifier.pt"  # next to the detector weights
 # throws out what is not a tool, but it can never bring back a tool that was not found.
 FINDER_CONF = 0.1
 MAX_TOOLS = 12  # boxes per frame that get classified
+# A box is no candidate at all, whatever its best tool scores, when the classifier says "none" with at
+# least this probability, or when the best tool does not beat "none" by at least the margin.
+NONE_VETO_THRESH = 0.5
+MIN_MARGIN_OVER_NONE = 0.0
 
 
 def _compute_iou_and_containment(
@@ -72,6 +76,21 @@ def _without_repeats(boxes: Sequence[Tuple[float, float, float, float]], names: 
     return kept
 
 
+def tool_scores(
+    probs: np.ndarray,
+    tool_columns: Sequence[int],
+    none_column: Optional[int],
+    none_veto_thresh: float = NONE_VETO_THRESH,
+    min_margin_over_none: float = MIN_MARGIN_OVER_NONE,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """(tool probabilities per box, whether the box passes the "none" veto)."""
+    scores = probs[:, list(tool_columns)]
+    if none_column is None or not len(probs):
+        return scores, np.ones(len(probs), bool)
+    p_none = probs[:, none_column]
+    return scores, (p_none < none_veto_thresh) & (scores.max(1) - p_none >= min_margin_over_none)
+
+
 class YOLODetector(BaseDetector):
     """Zone-aware or free-placement YOLO detector for TÜBİTAK MTA tools."""
 
@@ -82,7 +101,11 @@ class YOLODetector(BaseDetector):
         conf_thresh: float = 0.35,
         iou_match_thresh: float = 0.25,
         free_placement: bool = False,
+        none_veto_thresh: float = NONE_VETO_THRESH,
+        min_margin_over_none: float = MIN_MARGIN_OVER_NONE,
     ) -> None:
+        self.none_veto_thresh = float(none_veto_thresh)
+        self.min_margin_over_none = float(min_margin_over_none)
         self.weights_path = resolve_path(weights_path)
         self.zones: List[ZoneSpec] = list(zones) if zones is not None else []
         self.conf_thresh: float = float(conf_thresh)
@@ -113,7 +136,7 @@ class YOLODetector(BaseDetector):
             self._class_names = {idx: str(v) for idx, v in enumerate(names)}
         if len(self._class_names) == 1:
             self._classifier = ToolClassifier(self.weights_path.with_name(CLASSIFIER_FILE))
-            known = [n for n in self._classifier.class_names if n != NONE_CLASS]
+            known = [self._classifier.class_names[i] for i in self._classifier.tool_columns]
             self._class_names = dict(enumerate(known))
 
     def set_reference(self, ref_bgr: np.ndarray, zones: List[ZoneSpec]) -> None:
@@ -144,11 +167,7 @@ class YOLODetector(BaseDetector):
             if self._classifier is None:
                 named = zip(rects, [[(int(c), float(p))] for c, p in zip(boxes.cls.cpu().numpy(), boxes.conf.cpu().numpy())])
             else:
-                scores = self._classifier.classify(frame_bgr, rects)[:, : len(self._class_names)]
-                keep = 3 if alternatives else 1
-                best = scores.argmax(1)
-                unique = _without_repeats(rects, best, scores.max(1))
-                named = [(rects[k], [(int(i), float(scores[k][i])) for i in np.argsort(-scores[k])[:keep]]) for k in unique]
+                named = self._name_boxes(rects, self._classifier.classify(frame_bgr, rects), alternatives)
             for (x, y, w, h), guesses in named:
                 for class_id, score in guesses:
                     if score < min_conf:
@@ -166,6 +185,22 @@ class YOLODetector(BaseDetector):
         found.sort(key=lambda item: item["conf"], reverse=True)
         self.last_raw_detections = found
         return found
+
+    def _name_boxes(
+        self, rects: List[Tuple[float, float, float, float]], probs: np.ndarray, alternatives: bool
+    ) -> List[Tuple[Tuple[float, float, float, float], List[Tuple[int, float]]]]:
+        """Boxes that are tools, each with its best names as (class id, probability)."""
+        scores, passed = tool_scores(
+            probs, self._classifier.tool_columns, self._classifier.none_column,
+            self.none_veto_thresh, self.min_margin_over_none,
+        )
+        tools = np.flatnonzero(passed)
+        rects, scores = [rects[k] for k in tools], scores[tools]
+        if not rects:
+            return []
+        unique = _without_repeats(rects, scores.argmax(1), scores.max(1))
+        keep = 3 if alternatives else 1
+        return [(rects[k], [(int(i), float(scores[k][i])) for i in np.argsort(-scores[k])[:keep]]) for k in unique]
 
     @property
     def class_names(self) -> List[str]:
