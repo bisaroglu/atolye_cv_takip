@@ -8,14 +8,23 @@ of the full-size frame.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, List, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 
+from src.detectors.onnx_models import OnnxClassifier, choose_weights
+
 CROP_SIZE = 224
 CROP_MARGIN = 1.04  # side of the square crop relative to the longer side of the box
 NONE_CLASS = "none"  # hands, faces, furniture: anything that is not a known tool
+
+# A box is no candidate at all, whatever its best tool scores, when the classifier says "none" with at
+# least NONE_VETO_THRESH, or when its best tool is not at least MIN_MARGIN_OVER_NONE ahead of "none".
+# The margin is negative on purpose: a doubtful box may still make the app ask, never log. On the replayed
+# showings a margin of 0 threw away the hints that led to a question and one tool was logged wrongly.
+NONE_VETO_THRESH = 0.5
+MIN_MARGIN_OVER_NONE = -0.2
 
 
 def crop_square(image: np.ndarray, center: Tuple[float, float], side: float, size: int = CROP_SIZE) -> np.ndarray:
@@ -34,20 +43,39 @@ def crop_square(image: np.ndarray, center: Tuple[float, float], side: float, siz
     return cv2.warpAffine(part, matrix, (size, size), flags=cv2.INTER_LINEAR, borderValue=(114, 114, 114))
 
 
-class ToolClassifier:
-    def __init__(self, weights_path: Path) -> None:
-        if not weights_path.is_file():
-            raise FileNotFoundError(f"Alet sınıflandırma modeli bulunamadı: '{weights_path}'.")
-        from ultralytics import YOLO
+def split_columns(class_names: Sequence[str]) -> Tuple[List[int], Optional[int]]:
+    """Columns of the tools and the column of NONE_CLASS (None if the model has no such class).
 
-        self._model: Any = YOLO(str(weights_path))
-        names = self._model.names
+    Looked up by name, because the order of the classes depends on how the model was trained.
+    """
+    none = class_names.index(NONE_CLASS) if NONE_CLASS in class_names else None
+    return [i for i in range(len(class_names)) if i != none], none
+
+
+class ToolClassifier:
+    def __init__(self, weights_path: Path, runtime: str = "torch") -> None:
+        self.weights_path = choose_weights(weights_path, runtime)
+        if not self.weights_path.is_file():
+            raise FileNotFoundError(f"Alet sınıflandırma modeli bulunamadı: '{weights_path}'.")
+        self._onnx: Optional[OnnxClassifier] = None
+        self._model: Any = None
+        if self.weights_path.suffix == ".onnx":
+            self._onnx = OnnxClassifier(self.weights_path)
+            names = self._onnx.names
+        else:
+            from ultralytics import YOLO
+
+            self._model = YOLO(str(self.weights_path))
+            names = self._model.names
         self.class_names: List[str] = [names[i] for i in range(len(names))]
+        self.tool_columns, self.none_column = split_columns(self.class_names)
 
     def classify(self, frame_bgr: np.ndarray, boxes: Sequence[Tuple[float, float, float, float]]) -> np.ndarray:
         """Probabilities per (x, y, w, h) box, one column per entry of `class_names`."""
         if not boxes:
             return np.zeros((0, len(self.class_names)), np.float32)
         crops = [crop_square(frame_bgr, (x + w / 2, y + h / 2), CROP_MARGIN * max(w, h)) for x, y, w, h in boxes]
+        if self._onnx is not None:
+            return self._onnx.probabilities(crops)
         results = self._model.predict(crops, imgsz=CROP_SIZE, verbose=False)
         return np.stack([r.probs.data.cpu().numpy() for r in results])

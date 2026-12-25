@@ -66,7 +66,8 @@ class PathTests(unittest.TestCase):
     def test_paths_written_in_the_docs_exist(self) -> None:
         """Every repo path in backticks, links or commands of the documents has to be real."""
         created_later = ("data/logs", "runs/", "data/mta_yolo_synth", "configs/local_config.yaml",
-                         "configs/custom_zones.json", "data/reference_custom.png", "models/mta_best_old.pt")
+                         "configs/custom_zones.json", "data/reference_custom.png", "models/mta_best_old.pt",
+                         "data/feedback_captures", "models/mta_classifier_old.pt", "models/mta_best.onnx", "models/mta_classifier.onnx")
         pattern = re.compile(r"(?<![\w/.\-])((?:src|scripts|configs|data|assets|models|docs|notebooks|tests)/[\w./\-]*[\w/])")
         for doc in [PROJECT_ROOT / "README.md", *sorted((PROJECT_ROOT / "docs").glob("*.md"))]:
             for path in sorted(set(pattern.findall(doc.read_text(encoding="utf-8")))):

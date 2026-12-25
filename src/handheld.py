@@ -6,7 +6,9 @@ cannot, the session asks the user instead of guessing.
 
 Rules:
 - Things already in view when monitoring starts are background and never logged.
-- First confirmed showing of a tool logs ALINDI, the next showing logs GERI_KONDU.
+- First confirmed showing of a tool logs ALINDI, the next showing logs GERI_KONDU. With several units
+  of a tool in stock that rule is not enough, so the direction can be fixed (Alış / İade), follows the
+  selected person, or is asked for.
 - A tool has to leave the view (or be put down and left still) before it can be logged again.
 """
 
@@ -14,17 +16,19 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Deque, Dict, Iterable, List, Optional, Sequence, Tuple
+from uuid import uuid4
 
-from src.models import EventType, ItemEvent
+from src.models import BorrowRecord, EventType, ItemEvent
 from src.tool_catalog import display_name
 
 Box = Tuple[int, int, int, int]  # x, y, w, h
 HAND_SCAN_CONF = 0.05  # weak guesses count as evidence too; the session decides what is certain
 HAND_NOTE = "elde gösterildi"
-MANUAL_NOTE = "elde gösterildi, elle seçildi"
+MANUAL_NOTE = "elde gösterildi, elle seçildi"  # every note of this mode starts with HAND_NOTE
+PHOTO_NOTE = "elde gösterildi, fotoğraftan"
 
 
 class HandPhase(str, Enum):
@@ -32,7 +36,18 @@ class HandPhase(str, Enum):
     EMPTY = "EMPTY"  # nothing held up
     LOOKING = "LOOKING"  # something is held up, gathering evidence
     UNSURE = "UNSURE"  # evidence is split between tools, the user has to pick
+    DIRECTION = "DIRECTION"  # the tool is certain, but not whether it goes out or comes back
     LOGGED = "LOGGED"  # recognised; waiting for the tool to leave the view
+
+
+class TransactionMode(str, Enum):
+    AUTO = "auto"  # first showing takes, next showing returns
+    TAKE = "take"  # every showing takes a unit
+    RETURN = "return"  # every showing returns a unit
+
+
+class StockError(ValueError):
+    """The event would contradict the stock: nothing left to take, or nothing out to return."""
 
 
 @dataclass
@@ -62,6 +77,8 @@ class HandView:
     bbox: Optional[Box] = None
     choices: List[str] = field(default_factory=list)
     event: Optional[ItemEvent] = None
+    message: str = ""
+    directions: List[EventType] = field(default_factory=list)  # possible answers in phase DIRECTION
 
 
 @dataclass
@@ -95,11 +112,18 @@ class HandheldSession:
 
     def __init__(
         self,
-        out_since: Optional[Dict[str, datetime]] = None,
+        borrowed: Iterable[BorrowRecord] = (),
         settings: Optional[HandSettings] = None,
+        stock: Optional[Dict[str, int]] = None,
+        mode: TransactionMode = TransactionMode.AUTO,
+        borrower: str = "",
     ) -> None:
         self.settings = settings or HandSettings()
-        self.out_since: Dict[str, datetime] = dict(out_since or {})
+        self.borrowed: List[BorrowRecord] = sorted(borrowed, key=lambda b: b.taken_at)  # one entry per unit out
+        self.stock: Dict[str, int] = dict(stock or {})
+        self.mode = mode
+        self.borrower = borrower  # who takes the next tool
+        self._returned: Dict[str, BorrowRecord] = {}  # closed records, so that a return can be undone
         self.view = HandView()
         self._start: Optional[float] = None
         self._background: List[_Still] = []
@@ -113,6 +137,80 @@ class HandheldSession:
         self._rest: Optional[Tuple[Box, float]] = None  # where and since when the held tool lies still
         self._last_seen: Dict[str, float] = {}
         self._asked_at = -1e9  # last time the session was unsure
+        self._question_note = HAND_NOTE
+
+    # --- Stock ---------------------------------------------------------------
+
+    def units_out(self, cls: str) -> List[BorrowRecord]:
+        return [b for b in self.borrowed if b.class_id == cls]
+
+    def stock_of(self, cls: str) -> int:
+        return max(1, int(self.stock.get(cls, 1)))
+
+    @property
+    def out_since(self) -> Dict[str, datetime]:
+        """Tools with at least one unit out -> when the first of those units was taken."""
+        out: Dict[str, datetime] = {}
+        for record in self.borrowed:
+            out.setdefault(record.class_id, record.taken_at)
+        return out
+
+    def _direction(self, cls: str) -> Tuple[Optional[EventType], str]:
+        """Whether showing this tool takes or returns a unit; None and the reason if that is not clear."""
+        out, stock = self.units_out(cls), self.stock_of(cls)
+        if self.mode == TransactionMode.TAKE:
+            if len(out) < stock:
+                return EventType.TAKEN, ""
+            return None, f"Kayda göre hepsi zaten dışarıda ({len(out)} / {stock})."
+        if self.mode == TransactionMode.RETURN:
+            return (EventType.RETURNED, "") if out else (None, "Bu alet kayıtlarda dışarıda görünmüyor.")
+        if not out:
+            return EventType.TAKEN, ""
+        if len(out) >= stock:
+            return EventType.RETURNED, ""
+        if self.borrower:
+            mine = any(b.borrower == self.borrower for b in out)
+            return (EventType.RETURNED if mine else EventType.TAKEN), ""
+        return None, f"{len(out)} / {stock} dışarıda. Alıyor musunuz, geri mi koyuyorsunuz?"
+
+    def record(
+        self, cls: str, kind: EventType, now: datetime, note: str = MANUAL_NOTE, conf: float = 1.0,
+        box: Optional[Box] = None, record_id: Optional[str] = None,
+    ) -> ItemEvent:
+        """Take or return one unit. Raises StockError if the stock does not allow it.
+
+        A return closes the given record, else one of the selected person, else the one out longest.
+        """
+        out = self.units_out(cls)
+        duration = None
+        if kind == EventType.TAKEN:
+            if len(out) >= self.stock_of(cls):
+                raise StockError(f"{display_name(cls)}: hepsi zaten dışarıda ({len(out)} / {self.stock_of(cls)}).")
+            unit = BorrowRecord(uuid4().hex[:12], cls, now, self.borrower)
+            self.borrowed.append(unit)
+        else:
+            unit = next((b for b in out if b.record_id == record_id), None)
+            if unit is None and record_id is None and out:
+                unit = next((b for b in out if self.borrower and b.borrower == self.borrower), out[0])
+            if unit is None:
+                raise StockError(f"{display_name(cls)}: dışarıda görünmüyor.")
+            self.borrowed.remove(unit)
+            self._returned[unit.record_id] = unit
+            duration = max(0.0, (now - unit.taken_at).total_seconds())
+            if self.borrower and unit.borrower and self.borrower != unit.borrower:
+                note = f"{note}; iade eden: {self.borrower}"
+        return ItemEvent(
+            timestamp=now,
+            item_id=cls,
+            item_name=display_name(cls),
+            event_type=kind,
+            confidence=round(conf, 4),
+            duration_sec=duration,
+            zone_bbox=box,
+            notes=note,
+            borrower=unit.borrower or self.borrower,
+            record_id=unit.record_id,
+        )
 
     # --- Per frame -----------------------------------------------------------
 
@@ -225,8 +323,10 @@ class HandheldSession:
     def _decide(self, t: float, now: datetime) -> List[ItemEvent]:
         s = self.settings
         if self._since is None:
-            if self.view.phase == HandPhase.UNSURE and t - self._asked_at < s.ask_sec:
-                self.view.bbox = None
+            if self.view.phase == HandPhase.DIRECTION and self._held is not None:
+                self._asked_at = max(self._asked_at, self._held_seen)
+            if self._question_open and t - self._asked_at < s.ask_sec:
+                self.view.bbox = self._held_box if t - self._held_seen < 0.3 else None
             elif self._held is None:
                 self.view = HandView(phase=HandPhase.EMPTY)
             elif self.view.phase == HandPhase.LOGGED:
@@ -267,7 +367,7 @@ class HandheldSession:
         unsure = waited >= s.unsure_sec and steady and mean_conf >= 0.25
         if unsure:
             self._asked_at = t
-        elif self.view.phase == HandPhase.UNSURE and (waited < s.confirm_sec / 2 or t - self._last_hit > 0.3):
+        elif self._question_open and (waited < s.confirm_sec / 2 or t - self._last_hit > 0.3):
             return []  # neither a flicker nor lowering the tool may wipe the open question
         self.view = HandView(
             phase=HandPhase.UNSURE if unsure else HandPhase.LOOKING,
@@ -279,6 +379,10 @@ class HandheldSession:
         )
         return []
 
+    @property
+    def _question_open(self) -> bool:
+        return self.view.phase in (HandPhase.UNSURE, HandPhase.DIRECTION)
+
     def _confirm(
         self, cls: str, conf: float, box: Optional[Box], t: float, now: datetime, note: str
     ) -> List[ItemEvent]:
@@ -288,45 +392,77 @@ class HandheldSession:
         self._held, self._held_box, self._held_seen = cls, box, t
         self._rest = None
         self._reset_evidence()
-        same_showing = away < self.settings.same_tool_gap_sec
-        event = None if same_showing else self._toggle(cls, conf, box, now, note)
-        self.view = HandView(phase=HandPhase.LOGGED, class_id=cls, confidence=conf, progress=1.0, bbox=box, event=event)
+        if away < self.settings.same_tool_gap_sec:
+            if self.view.phase == HandPhase.DIRECTION and self.view.class_id == cls:
+                self.view.bbox = box  # still waiting for the answer
+            else:
+                self.view = HandView(phase=HandPhase.LOGGED, class_id=cls, confidence=conf, progress=1.0, bbox=box)
+            return []
+        event = self._log_or_ask(cls, conf, box, t, now, note)
         return [event] if event else []
 
-    def _toggle(self, cls: str, conf: float, box: Optional[Box], now: datetime, note: str) -> ItemEvent:
-        taken_at = self.out_since.pop(cls, None)
-        if taken_at is None:
-            self.out_since[cls] = now
-        return ItemEvent(
-            timestamp=now,
-            item_id=cls,
-            item_name=display_name(cls),
-            event_type=EventType.TAKEN if taken_at is None else EventType.RETURNED,
-            confidence=round(conf, 4),
-            duration_sec=None if taken_at is None else max(0.0, (now - taken_at).total_seconds()),
-            zone_bbox=box,
-            notes=note,
+    def _log_or_ask(
+        self, cls: str, conf: float, box: Optional[Box], t: float, now: datetime, note: str
+    ) -> Optional[ItemEvent]:
+        kind, message = self._direction(cls)
+        if kind is not None:
+            event = self.record(cls, kind, now, note, conf, box)
+            self.view = HandView(HandPhase.LOGGED, class_id=cls, confidence=conf, progress=1.0, bbox=box, event=event)
+            return event
+        out = len(self.units_out(cls))
+        possible = [EventType.TAKEN] * (out < self.stock_of(cls)) + [EventType.RETURNED] * (out > 0)
+        self._asked_at = t
+        self.view = HandView(
+            HandPhase.DIRECTION, class_id=cls, confidence=conf, progress=1.0, bbox=box, message=message, directions=possible
         )
+        self._question_note = note
+        return None
+
+    @property
+    def background_boxes(self) -> List[Box]:
+        """Places where a tool has been lying since the background was learned."""
+        return [item.bbox for item in self._background]
+
+    def rests_in_background(self, box: Sequence[float]) -> bool:
+        """True for a place where something was lying already, whatever it is."""
+        return any(overlap(item.bbox, box)[0] >= 0.5 for item in self._background)
 
     # --- User corrections ------------------------------------------------------
 
-    def choose(self, cls: str, t: float, now: datetime) -> ItemEvent:
-        """The user names the tool: used when the session is unsure or logged the wrong one."""
+    def choose(self, cls: str, t: float, now: datetime) -> Optional[ItemEvent]:
+        """The user names the tool: used when the session is unsure or logged the wrong one.
+
+        Returns None when the direction has to be asked as well (view.phase is then DIRECTION).
+        """
         self._last_seen[cls] = t
-        self._held, self._held_box, self._held_seen = cls, self.view.bbox, t
+        box = self.view.bbox
+        self._held, self._held_box, self._held_seen = cls, box, t
         self._rest = None
         self._reset_evidence()
-        event = self._toggle(cls, 1.0, self.view.bbox, now, MANUAL_NOTE)
+        return self._log_or_ask(cls, 1.0, box, t, now, MANUAL_NOTE)
+
+    def answer(self, kind: Optional[EventType], now: datetime) -> Optional[ItemEvent]:
+        """The user says whether the shown tool goes out or comes back; None logs nothing."""
+        view = self.view
+        if view.phase != HandPhase.DIRECTION or view.class_id is None:
+            return None
+        event = None
+        if kind is not None:
+            event = self.record(view.class_id, kind, now, self._question_note, view.confidence, view.bbox)
         self.view = HandView(
-            phase=HandPhase.LOGGED, class_id=cls, confidence=1.0, progress=1.0, bbox=self.view.bbox, event=event
+            HandPhase.LOGGED, class_id=view.class_id, confidence=view.confidence, progress=1.0, bbox=view.bbox, event=event
         )
         return event
 
     def undo(self, event: ItemEvent) -> None:
-        """Take back the effect of an event on which tools are out."""
+        """Take back the effect of an event on which units are out."""
         if event.event_type == EventType.TAKEN:
-            self.out_since.pop(event.item_id, None)
+            self.borrowed = [b for b in self.borrowed if b.record_id != event.record_id]
         elif event.duration_sec is not None:
-            self.out_since[event.item_id] = datetime.fromtimestamp(event.timestamp.timestamp() - event.duration_sec)
+            unit = self._returned.pop(event.record_id, None) or BorrowRecord(
+                event.record_id or uuid4().hex[:12], event.item_id,
+                event.timestamp - timedelta(seconds=event.duration_sec), event.borrower,
+            )
+            self.borrowed = sorted([*self.borrowed, unit], key=lambda b: b.taken_at)
         if self.view.event is event:
             self.view.event = None

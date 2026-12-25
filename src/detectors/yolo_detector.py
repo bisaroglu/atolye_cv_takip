@@ -7,6 +7,8 @@ models/mta_classifier.pt names them. A single YOLO model that knows several clas
 from __future__ import annotations
 
 import os
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -19,7 +21,9 @@ os.environ.setdefault(
 import numpy as np
 
 from src.detectors.base import BaseDetector
-from src.detectors.tool_classifier import NONE_CLASS, ToolClassifier
+from src.detectors.onnx_models import NMS_IOU, OnnxFinder, choose_weights
+from src.detectors.reuse import AnswerMemory
+from src.detectors.tool_classifier import MIN_MARGIN_OVER_NONE, NONE_VETO_THRESH, ToolClassifier
 from src.models import DetectionResult, ZoneSpec
 from src.paths import resolve_path
 from src.tool_catalog import display_name
@@ -72,6 +76,21 @@ def _without_repeats(boxes: Sequence[Tuple[float, float, float, float]], names: 
     return kept
 
 
+def tool_scores(
+    probs: np.ndarray,
+    tool_columns: Sequence[int],
+    none_column: Optional[int],
+    none_veto_thresh: float = NONE_VETO_THRESH,
+    min_margin_over_none: float = MIN_MARGIN_OVER_NONE,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """(tool probabilities per box, whether the box passes the "none" veto)."""
+    scores = probs[:, list(tool_columns)]
+    if none_column is None or not len(probs):
+        return scores, np.ones(len(probs), bool)
+    p_none = probs[:, none_column]
+    return scores, (p_none < none_veto_thresh) & (scores.max(1) - p_none >= min_margin_over_none)
+
+
 class YOLODetector(BaseDetector):
     """Zone-aware or free-placement YOLO detector for TÜBİTAK MTA tools."""
 
@@ -82,51 +101,89 @@ class YOLODetector(BaseDetector):
         conf_thresh: float = 0.35,
         iou_match_thresh: float = 0.25,
         free_placement: bool = False,
+        none_veto_thresh: float = NONE_VETO_THRESH,
+        min_margin_over_none: float = MIN_MARGIN_OVER_NONE,
+        runtime: str = "auto",
     ) -> None:
+        self.runtime = runtime  # "auto" uses ONNX Runtime when it is installed and the models were exported
+        self.none_veto_thresh = float(none_veto_thresh)
+        self.min_margin_over_none = float(min_margin_over_none)
         self.weights_path = resolve_path(weights_path)
         self.zones: List[ZoneSpec] = list(zones) if zones is not None else []
         self.conf_thresh: float = float(conf_thresh)
         self.iou_match_thresh: float = float(iou_match_thresh)
         self.free_placement: bool = bool(free_placement)
         self.last_raw_detections: List[Dict[str, Any]] = []
+        self.last_boxes: List[Tuple[Tuple[int, int, int, int], float]] = []  # all found places, also vetoed ones
         self._model: Any = None
         self._class_names: Dict[int, str] = {}
         self._classifier: Optional[ToolClassifier] = None
+        self._memory = AnswerMemory()
+        self._scan_lock = threading.Lock()  # a photo may be analysed while the camera thread is ending
+        # Duration of the last scan in ms, close-ups that went through the classifier and those that did not have to
+        self.last_timing: Dict[str, float] = {}
 
         self._load_model()
 
     def _load_model(self) -> None:
-        if not self.weights_path.is_file():
+        weights = choose_weights(self.weights_path, self.runtime)
+        if not weights.is_file():
             raise FileNotFoundError(
                 f"YOLO ağırlık dosyası bulunamadı: '{self.weights_path}'. "
                 "Lütfen eğitilmiş 'mta_best.pt' modelini 'models/' klasörüne yerleştirin "
                 "veya detector_mode olarak 'roi' kullanın."
             )
         Path(os.environ["YOLO_CONFIG_DIR"]).mkdir(parents=True, exist_ok=True)
-        from ultralytics import YOLO
+        if weights.suffix == ".onnx":
+            self._model = OnnxFinder(weights)
+        else:
+            from ultralytics import YOLO
 
-        self._model = YOLO(str(self.weights_path))
+            self._model = YOLO(str(weights))
         names = getattr(self._model, "names", {})
         if isinstance(names, dict):
             self._class_names = {int(k): str(v) for k, v in names.items()}
         elif isinstance(names, (list, tuple)):
             self._class_names = {idx: str(v) for idx, v in enumerate(names)}
         if len(self._class_names) == 1:
-            self._classifier = ToolClassifier(self.weights_path.with_name(CLASSIFIER_FILE))
-            known = [n for n in self._classifier.class_names if n != NONE_CLASS]
+            self._classifier = ToolClassifier(self.weights_path.with_name(CLASSIFIER_FILE), self.runtime)
+            known = [self._classifier.class_names[i] for i in self._classifier.tool_columns]
             self._class_names = dict(enumerate(known))
 
     def set_reference(self, ref_bgr: np.ndarray, zones: List[ZoneSpec]) -> None:
         """Update active zones (YOLO does not require a pixel reference template)."""
         self.zones = list(zones)
 
+    @property
+    def active_runtime(self) -> str:
+        return "ONNX Runtime" if isinstance(self._model, OnnxFinder) else "PyTorch"
+
+    def _find(self, frame_bgr: np.ndarray, conf: float, max_det: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """First stage: (corners x1 y1 x2 y2, confidence, class id) per box."""
+        if isinstance(self._model, OnnxFinder):
+            return self._model.find(frame_bgr, conf, max_det)
+        preds = self._model.predict(frame_bgr, conf=conf, iou=NMS_IOU, max_det=max_det, verbose=False)
+        boxes = getattr(preds[0], "boxes", None) if preds else None
+        if boxes is None or len(boxes) == 0:
+            return np.zeros((0, 4), np.float32), np.zeros(0, np.float32), np.zeros(0, np.float32)
+        return boxes.xyxy.cpu().numpy(), boxes.conf.cpu().numpy(), boxes.cls.cpu().numpy()
+
     def scan(
-        self, frame_bgr: np.ndarray, conf: Optional[float] = None, alternatives: bool = False
+        self,
+        frame_bgr: np.ndarray,
+        conf: Optional[float] = None,
+        alternatives: bool = False,
+        background: Optional[Sequence[Sequence[float]]] = None,
+        t: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         """Every tool visible anywhere in the frame, most certain first.
 
         Each entry has bbox (x, y, w, h), class_id, class_name, display_name and conf. With
         `alternatives`, a box that could be more than one tool is listed once for each of them.
+
+        For video, pass the boxes that are known to rest in the `background` (an empty list if none) and
+        the time `t` in seconds. Places that still look the same then keep their name for a while, and the
+        classifier only works on what is new or has changed.
         """
         if frame_bgr is None or frame_bgr.size == 0:
             raise ValueError("Input frame cannot be None or empty.")
@@ -134,38 +191,74 @@ class YOLODetector(BaseDetector):
             self._load_model()
         min_conf = self.conf_thresh if conf is None else conf
 
-        found: List[Dict[str, Any]] = []
-        first_stage = FINDER_CONF if self._classifier else min_conf
-        preds = self._model.predict(frame_bgr, conf=first_stage, max_det=MAX_TOOLS if self._classifier else 100, verbose=False)
-        boxes = getattr(preds[0], "boxes", None) if preds else None
-        if boxes is not None and len(boxes) > 0:
-            corners = boxes.xyxy.cpu().numpy()
+        with self._scan_lock:
+            began = time.perf_counter()
+            corners, sure, classes = self._find(
+                frame_bgr, FINDER_CONF if self._classifier else min_conf, MAX_TOOLS if self._classifier else 100
+            )
+            middle = time.perf_counter()
             rects = [(float(x1), float(y1), float(x2 - x1), float(y2 - y1)) for x1, y1, x2, y2 in corners]
+            boxes = [(tuple(int(round(v)) for v in rect), float(p)) for rect, p in zip(rects, sure)]
+            classified = 0
             if self._classifier is None:
-                named = zip(rects, [[(int(c), float(p))] for c, p in zip(boxes.cls.cpu().numpy(), boxes.conf.cpu().numpy())])
+                named = list(zip(rects, [[(int(c), float(p))] for c, p in zip(classes, sure)]))
             else:
-                scores = self._classifier.classify(frame_bgr, rects)[:, : len(self._class_names)]
-                keep = 3 if alternatives else 1
-                best = scores.argmax(1)
-                unique = _without_repeats(rects, best, scores.max(1))
-                named = [(rects[k], [(int(i), float(scores[k][i])) for i in np.argsort(-scores[k])[:keep]]) for k in unique]
-            for (x, y, w, h), guesses in named:
-                for class_id, score in guesses:
-                    if score < min_conf:
-                        continue
-                    name = self._class_names.get(class_id, str(class_id))
-                    found.append(
-                        {
-                            "bbox": (int(round(x)), int(round(y)), max(1, int(round(w))), max(1, int(round(h)))),
-                            "class_id": class_id,
-                            "class_name": name,
-                            "display_name": display_name(name),
-                            "conf": score,
-                        }
-                    )
+                probs, classified = self._classify(frame_bgr, rects, background, time.monotonic() if t is None else t)
+                named = self._name_boxes(rects, probs, alternatives)
+            self.last_boxes = boxes
+            self.last_timing = {
+                "finder_ms": (middle - began) * 1000,
+                "classifier_ms": (time.perf_counter() - middle) * 1000,
+                "classified": classified,
+                "reused": len(rects) - classified,
+            }
+
+        found: List[Dict[str, Any]] = []
+        for (x, y, w, h), guesses in named:
+            for class_id, score in guesses:
+                if score < min_conf:
+                    continue
+                name = self._class_names.get(class_id, str(class_id))
+                found.append(
+                    {
+                        "bbox": (int(round(x)), int(round(y)), max(1, int(round(w))), max(1, int(round(h)))),
+                        "class_id": class_id,
+                        "class_name": name,
+                        "display_name": display_name(name),
+                        "conf": score,
+                    }
+                )
         found.sort(key=lambda item: item["conf"], reverse=True)
         self.last_raw_detections = found
         return found
+
+    def _classify(
+        self, frame_bgr: np.ndarray, rects: List[Tuple[float, float, float, float]],
+        background: Optional[Sequence[Sequence[float]]], t: float,
+    ) -> Tuple[np.ndarray, int]:
+        """(probabilities per box, how many boxes the classifier had to look at)"""
+        if background is None:
+            return self._classifier.classify(frame_bgr, rects), len(rects)
+        answers = self._memory.recall(frame_bgr, rects, background, t)
+        todo = [i for i, answer in enumerate(answers) if answer is None]
+        fresh = self._classifier.classify(frame_bgr, [rects[i] for i in todo])
+        return self._memory.store(rects, answers, fresh, t), len(todo)
+
+    def _name_boxes(
+        self, rects: List[Tuple[float, float, float, float]], probs: np.ndarray, alternatives: bool
+    ) -> List[Tuple[Tuple[float, float, float, float], List[Tuple[int, float]]]]:
+        """Boxes that are tools, each with its best names as (class id, probability)."""
+        scores, passed = tool_scores(
+            probs, self._classifier.tool_columns, self._classifier.none_column,
+            self.none_veto_thresh, self.min_margin_over_none,
+        )
+        tools = np.flatnonzero(passed)
+        rects, scores = [rects[k] for k in tools], scores[tools]
+        if not rects:
+            return []
+        unique = _without_repeats(rects, scores.argmax(1), scores.max(1))
+        keep = 3 if alternatives else 1
+        return [(rects[k], [(int(i), float(scores[k][i])) for i in np.argsort(-scores[k])[:keep]]) for k in unique]
 
     @property
     def class_names(self) -> List[str]:

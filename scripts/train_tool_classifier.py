@@ -50,26 +50,35 @@ class CloseUps(Dataset):
     def __getitem__(self, index: int) -> Tuple[torch.Tensor, int]:
         path, label = self.items[index]
         img = read_image(path)
-        full = img.shape[0]
-        if self.augment:
-            side = random.randint(round(full * 0.81), full)
-            x, y = random.randint(0, full - side), random.randint(0, full - side)
-            img = cv2.resize(img[y : y + side, x : x + side], (CROP_SIZE, CROP_SIZE))
-            if random.random() < 0.5:
-                img = img[:, ::-1]
-            if random.random() < 0.15:
-                img = img[::-1]
-            gains = random.uniform(0.8, 1.2) * np.float32([random.uniform(0.93, 1.07) for _ in range(3)])
-            img = np.clip(img.astype(np.float32) * gains + random.uniform(-12, 12), 0, 255)
-            if random.random() < 0.3:  # hide a part, as fingers do
-                h, w = random.randint(25, 85), random.randint(25, 85)
-                y, x = random.randint(0, CROP_SIZE - h - 1), random.randint(0, CROP_SIZE - w - 1)
-                img[y : y + h, x : x + w] = np.random.randint(0, 255, 3)
-        else:  # exactly the part the app looks at
-            m = (full - round(full * CROP_MARGIN / 1.15)) // 2
-            img = cv2.resize(img[m : full - m, m : full - m], (CROP_SIZE, CROP_SIZE))
-        rgb = img[:, :, ::-1].astype(np.uint8).copy()
+        img = vary(img) if self.augment else as_seen(img)
+        rgb = img[:, :, ::-1].copy()
         return torch.from_numpy(rgb).permute(2, 0, 1), label
+
+
+def vary(img: np.ndarray) -> np.ndarray:
+    """A training view of a close-up that was cut with a margin of 1.15 around the tool."""
+    full = img.shape[0]
+    side = random.randint(round(full * 0.81), full)
+    x, y = random.randint(0, full - side), random.randint(0, full - side)
+    img = cv2.resize(img[y : y + side, x : x + side], (CROP_SIZE, CROP_SIZE))
+    if random.random() < 0.5:
+        img = img[:, ::-1]
+    if random.random() < 0.15:
+        img = img[::-1]
+    gains = random.uniform(0.8, 1.2) * np.float32([random.uniform(0.93, 1.07) for _ in range(3)])
+    img = np.clip(img.astype(np.float32) * gains + random.uniform(-12, 12), 0, 255)
+    if random.random() < 0.3:  # hide a part, as fingers do
+        h, w = random.randint(25, 85), random.randint(25, 85)
+        y, x = random.randint(0, CROP_SIZE - h - 1), random.randint(0, CROP_SIZE - w - 1)
+        img[y : y + h, x : x + w] = np.random.randint(0, 255, 3)
+    return img.astype(np.uint8)
+
+
+def as_seen(img: np.ndarray) -> np.ndarray:
+    """Exactly the part of such a close-up that the app looks at."""
+    full = img.shape[0]
+    m = (full - round(full * CROP_MARGIN / 1.15)) // 2
+    return cv2.resize(img[m : full - m, m : full - m], (CROP_SIZE, CROP_SIZE))
 
 
 def load_model(base: str) -> Tuple[Any, torch.nn.Module]:
@@ -85,12 +94,18 @@ def load_model(base: str) -> Tuple[Any, torch.nn.Module]:
     return wrapper, net
 
 
-def logits(net: torch.nn.Module, images: torch.Tensor) -> torch.Tensor:
+def features(net: torch.nn.Module, images: torch.Tensor) -> torch.Tensor:
+    """What the last layer decides on: 1280 numbers per close-up."""
     x = images.float().div(255).contiguous(memory_format=torch.channels_last)
     for layer in net.model[:-1]:
         x = layer(x)
     head = net.model[-1]
-    return head.linear(head.drop(head.pool(head.conv(x)).flatten(1)))
+    return head.pool(head.conv(x)).flatten(1)
+
+
+def logits(net: torch.nn.Module, images: torch.Tensor) -> torch.Tensor:
+    head = net.model[-1]
+    return head.linear(head.drop(features(net, images)))
 
 
 def evaluate(net: torch.nn.Module, data: CloseUps, device: str) -> Tuple[float, float]:

@@ -64,6 +64,10 @@ def _icon_strokes(name: str, line: _Pen, box: _Pen, dot: _Pen, poly: _Pen) -> No
         line((9, 9), (15, 9))
         line((9, 13), (15, 13))
         line((9, 17), (12, 17))
+    elif name == "sliders":
+        for y, knob in ((6, 15), (12, 8), (18, 13)):
+            line((4, y), (20, y))
+            dot(knob, y, 2.4, True)
     elif name == "folder":
         line((3, 19), (3, 5), (9, 5), (11.5, 8), (21, 8), (21, 19), (3, 19))
     elif name == "check":

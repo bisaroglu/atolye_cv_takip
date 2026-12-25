@@ -1,0 +1,49 @@
+name: Testler
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    name: unittest (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      SKIP_GUI_TESTS: "1"  # the runners have no display; run them on your own computer without this
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            .github/workflows/ci.yml
+
+      # The normal Linux package of PyTorch brings gigabytes of CUDA along; on Windows it is CPU only already
+      - name: CPU PyTorch (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1 tk
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Bağımlılıklar
+        run: pip install -r requirements.txt onnx onnxruntime
+
+      - name: Testler
+        run: python -m unittest discover -s tests -v

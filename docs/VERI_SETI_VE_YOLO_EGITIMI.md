@@ -88,7 +88,25 @@ python scripts/train_tool_classifier.py --base models/mta_classifier.pt --epochs
 
 ---
 
-## 5. Sabit Kamera İçin 60 Saniyelik Saha Testi (Pano Modu)
+## 5. Uygulamadaki Düzeltmelerden Öğrenme
+
+"Yanlış alet", "Emin değilim" sorusunun cevabı, "Elle kaydet" ve "Fotoğrafta dene" ekranındaki **Yanlış alet** düğmesi, doğru aletin adıyla `data/feedback_captures/<sınıf>/` altına en çok 4 yakın plan resim ve bir JSON (tarih, sebep, modelin tahmini) yazar. Bunlar gerçek elde çekilmiş görüntülerdir, yani veri setinde en çok eksik olan veridir.
+
+```powershell
+python scripts/finetune_from_feedback.py --dry-run   # yalnızca ne olacağını gösterir
+python scripts/finetune_from_feedback.py
+```
+
+- Yalnızca `models/mta_classifier.pt` dosyasının **son katmanı** değişir, "alet nerede" modeli aynı kalır.
+- Eski bilgiyi unutmaması için 91 atölye fotoğrafındaki aletler de eğitime katılır.
+- Yeni model atölye fotoğraflarında daha kötüyse kaydedilmez. Eski dosya `models/mta_classifier_old.pt` olarak kalır.
+- ONNX kullanıyorsanız ardından `python scripts/export_onnx.py` komutunu yeniden çalıştırın.
+
+Ayrılmış modellerle yapılan denemede, düzeltilen ve önceden soru sorulan 7 gösterimin hepsi sonra doğru tanındı. Düzeltilmeyen yeni gösterimlerde doğru sayısı 41'de kaldı, yanlış kayıt 1'den 0'a indi. Görüntüler yapay üretildiği için gerçek elde sonuç farklı olabilir.
+
+---
+
+## 6. Sabit Kamera İçin 60 Saniyelik Saha Testi (Pano Modu)
 
 Pano bölgelerini ve eşikleri canlı atölyeye almadan önce tek seferlik bir doğrulama videosu kaydedin:
 

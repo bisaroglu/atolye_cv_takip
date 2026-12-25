@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import sys
 import threading
 import time
 import urllib.error
@@ -12,12 +13,18 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple, Union
+from typing import List, Optional, Tuple, Union
 
 import cv2
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+# A real camera never delivers exactly the same picture twice, because of sensor noise. A few equal frames
+# are normal for compressed streams of a quiet scene; this many seconds of them mean that it hangs.
+FROZEN_SEC = 5.0
+MAX_FROZEN_SEC = 60.0
+FIRST_FRAME_SEC = 3.0  # a webcam that opens but gives no picture for this long is tried another way
 
 
 @dataclass
@@ -31,6 +38,45 @@ class StreamStats:
     reconnect_count: int
     resolution: Tuple[int, int]
     is_file: bool
+    frozen: bool = False  # the source is connected but repeats the same picture
+
+
+class FreezeDetector:
+    """Notices a live stream that keeps sending one and the same frame."""
+
+    def __init__(self, frozen_sec: float = FROZEN_SEC) -> None:
+        self.frozen = False
+        self._first_limit = self._limit = frozen_sec
+        self._last: Optional[np.ndarray] = None
+        self._since = 0.0
+
+    def update(self, frame: np.ndarray, now: float) -> bool:
+        """True when it is time to reconnect: the picture has been exactly the same for too long.
+
+        `frozen` stays set until the picture changes. If it does not change after reconnecting either, it
+        may simply be a still image, so the next reconnect comes later each time.
+        """
+        last = self._last
+        same = (
+            last is not None
+            and last.shape == frame.shape
+            and np.array_equal(last[::16, ::16], frame[::16, ::16])  # settles it for nearly every frame
+            and np.array_equal(last, frame)
+        )
+        if not same:
+            self._last, self._since = frame, now
+            self.frozen, self._limit = False, self._first_limit
+        elif now - self._since >= self._limit:
+            self.frozen, self._since = True, now
+            self._limit = min(self._limit * 2, MAX_FROZEN_SEC)
+            return True
+        return False
+
+
+def webcam_backends() -> List[int]:
+    """Ways to open a webcam, in the order to try. On Windows the default one (Media Foundation) fails or
+    stays black with some cameras that work through DirectShow."""
+    return [cv2.CAP_ANY, cv2.CAP_DSHOW] if sys.platform.startswith("win") else [cv2.CAP_ANY]
 
 
 def _parse_source(source: Union[str, int]) -> Tuple[Union[str, int], str, bool]:
@@ -84,6 +130,7 @@ class CameraStream:
         reconnect_delay: float = 0.5,
         max_reconnect_delay: float = 5.0,
         request_timeout: float = 3.0,
+        frozen_sec: float = FROZEN_SEC,
     ) -> None:
         self._raw_source = source
         self._source, self._source_type, self._is_file = _parse_source(source)
@@ -122,6 +169,8 @@ class CameraStream:
         self._last_fps_wall = 0.0
         self._fps_window_frames = 0
         self._eof = False
+        self._backend_turn = 0  # raised when a webcam fails, so that the next attempt starts with another backend
+        self._freeze = FreezeDetector(max(0.1, frozen_sec))
 
     def __enter__(self) -> "CameraStream":
         return self.start()
@@ -164,15 +213,7 @@ class CameraStream:
             return cap
 
         if self._source_type == "webcam":
-            cap = cv2.VideoCapture(int(self._source))
-            if not cap.isOpened():
-                cap.release()
-                return None
-            try:
-                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            except Exception:
-                pass
-            return cap
+            return self._open_webcam()
 
         if self._source_type == "rtsp":
             # Hint FFmpeg for low-latency RTSP transport
@@ -205,6 +246,38 @@ class CameraStream:
             return cap
 
         return None
+
+    def _open_webcam(self) -> Optional[cv2.VideoCapture]:
+        """Open the webcam with the first backend that really delivers a picture."""
+        backends = webcam_backends()
+        turn = self._backend_turn % len(backends)
+        for backend in backends[turn:] + backends[:turn]:
+            cap = cv2.VideoCapture(int(self._source), backend)
+            if cap.isOpened():
+                try:
+                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                except Exception:
+                    pass
+                deadline = time.monotonic() + FIRST_FRAME_SEC
+                while time.monotonic() < deadline and not self._stop_event.is_set():
+                    ok, frame = cap.read()
+                    if ok and frame is not None:
+                        return cap
+                    self._stop_event.wait(0.05)
+            cap.release()
+            if len(backends) > 1:
+                logger.info("Webcam %s bu yolla açılamadı (backend %s).", self._source, backend)
+        return None
+
+    def _hangs(self, frame: np.ndarray, now: float) -> bool:
+        """Check a live frame. True means: reconnect, the stream repeats one picture."""
+        hangs = self._freeze.update(frame, now)
+        if hangs:
+            logger.warning("Görüntü bir süredir hiç değişmedi, yeniden bağlanılıyor.")
+            self._backend_turn += 1
+        with self._lock:
+            self._reconnect_count += hangs
+        return hangs
 
     def _read_video_fps(self, cap: cv2.VideoCapture) -> float:
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
@@ -293,6 +366,7 @@ class CameraStream:
                 if frame is not None:
                     frame = self._preprocess_frame(frame)
                     now_wall = time.monotonic()
+                    self._hangs(frame, now_wall)  # every picture is a new request, there is nothing to reopen
                     with self._lock:
                         self._latest_frame = frame
                         self._latest_ts = now_wall
@@ -356,6 +430,7 @@ class CameraStream:
 
                 # Live stream read failure -> reconnect (or switch HTTP to /shot.jpg fallback)
                 self._release_cap()
+                self._backend_turn += 1
                 with self._lock:
                     self._connected = False
                     self._reconnect_count += 1
@@ -386,6 +461,9 @@ class CameraStream:
                 file_frame_idx += 1
             else:
                 ts = now_wall
+                if self._hangs(frame, now_wall):
+                    self._release_cap()
+                    continue
 
             with self._lock:
                 self._latest_frame = frame
@@ -468,6 +546,7 @@ class CameraStream:
                 reconnect_count=int(self._reconnect_count),
                 resolution=(int(self._resolution[0]), int(self._resolution[1])),
                 is_file=bool(self._is_file),
+                frozen=self._freeze.frozen,
             )
 
     def stop(self) -> None:

@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Atölye CV Takip</title>
+<style>
+  :root {
+    --bg: #131517; --panel: #1B1E21; --line: #2E3338; --text: #F1F3F4; --muted: #9DA6AD;
+    --ok: #4CC38A; --warn: #F0913A; --bad: #F2555A; --bad-bg: #3A1E21; --out-bg: #33271B;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 16px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    padding: max(20px, env(safe-area-inset-top)) 16px 40px; max-width: 1000px; margin: 0 auto;
+  }
+  header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; color: var(--muted); font-size: 14px; }
+  #count { font-size: clamp(34px, 10vw, 56px); line-height: 1.1; letter-spacing: -0.02em; margin: 14px 0 4px; text-wrap: balance; }
+  #detail { color: var(--muted); }
+  #lost { background: var(--bad-bg); color: var(--bad); border-radius: 10px; padding: 12px 14px; margin-top: 14px; }
+  main { display: grid; gap: 28px; margin-top: 24px; }
+  @media (min-width: 800px) { main { grid-template-columns: 3fr 2fr; align-items: start; } }
+  h2 { font-size: 16px; margin-bottom: 10px; }
+  ul { list-style: none; padding: 0; }
+  #out li {
+    background: var(--out-bg); border-radius: 10px; padding: 12px 14px; margin-bottom: 8px;
+    display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; align-items: baseline;
+  }
+  #out li.late { background: var(--bad-bg); }
+  #out b { font-size: 18px; overflow-wrap: anywhere; }
+  #out .time { color: var(--warn); font-weight: 600; white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
+  #out .late .time { color: var(--bad); }
+  #out small { font-size: 14px; color: var(--text); opacity: .85; overflow-wrap: anywhere; }
+  #out small:last-child { text-align: right; }
+  #events li {
+    display: grid; grid-template-columns: 3.4em 1fr auto; gap: 0 10px; padding: 9px 0;
+    border-bottom: 1px solid var(--line); font-size: 15px;
+  }
+  #events time, #events .who { color: var(--muted); font-variant-numeric: tabular-nums; }
+  #events .who { grid-column: 2 / -1; font-size: 14px; }
+  #events .ALINDI { color: var(--warn); }
+  #events .GERI_KONDU { color: var(--ok); }
+  .none { color: var(--muted); }
+</style>
+</head>
+<body>
+<header><span>Atölye CV Takip</span><span id="clock"></span></header>
+<h1 id="count" aria-live="polite">Yükleniyor</h1>
+<p id="detail"></p>
+<p id="lost" role="alert" hidden></p>
+<main>
+  <section><h2>Dışarıdaki aletler</h2><ul id="out"></ul></section>
+  <section><h2>Son olaylar</h2><ul id="events"></ul></section>
+</main>
+<noscript>Bu sayfa için JavaScript gerekli.</noscript>
+<script>
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const make = (tag, text, cls) => {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    if (cls) node.className = cls;
+    return node;
+  };
+  const span = (sec) => {
+    const min = Math.floor(sec / 60);
+    if (min < 1) return "az önce";
+    if (min < 60) return `${min} dk`;
+    const hours = Math.floor(min / 60);
+    return hours < 24 ? `${hours} sa ${min % 60} dk` : `${Math.floor(hours / 24)} gün ${hours % 24} sa`;
+  };
+  // Times come without a zone, in the workshop's own time, and are shown as they are
+  const clock = (iso, today) => iso.slice(0, 10) === today ? iso.slice(11, 16) : `${iso.slice(8, 10)}.${iso.slice(5, 7)}`;
+
+  function show(state) {
+    const today = state.now.slice(0, 10);
+    const late = state.out.filter((r) => r.overdue).length;
+    const count = $("count");
+    count.textContent = state.out.length ? `${state.out.length} alet dışarıda` : "Tüm aletler yerinde";
+    count.style.color = `var(--${late ? "bad" : state.out.length ? "warn" : "ok"})`;
+    $("detail").textContent = `${state.total} adedin ${state.total - state.out.length} tanesi yerinde${late ? `, ${late} tanesi gecikti` : ""}`;
+    $("clock").textContent = state.now.slice(11, 16);
+    document.title = state.out.length ? `${state.out.length} dışarıda · Atölye CV Takip` : "Atölye CV Takip";
+
+    $("out").replaceChildren(...(state.out.length ? state.out.map((r) => {
+      const li = make("li", "", r.overdue ? "late" : "");
+      li.append(make("b", r.name), make("span", span(r.out_sec), "time"),
+        make("small", r.borrower), make("small", `${r.overdue ? "Gecikti, " : ""}${clock(r.taken_at, today)}`));
+      return li;
+    }) : [make("li", "Şu an dışarıda alet yok.", "none")]));
+    if (!state.out.length) $("out").firstChild.style.background = "none";
+
+    $("events").replaceChildren(...(state.events.length ? state.events.map((e) => {
+      const li = make("li", "");
+      li.append(make("time", clock(e.at, today)), make("span", e.name), make("span", e.label, e.event));
+      if (e.borrower) li.append(make("span", e.borrower, "who"));
+      return li;
+    }) : [make("li", "Henüz kayıt yok.", "none")]));
+  }
+
+  let lastOk = Date.now(), timer = 0;
+  async function load() {
+    clearTimeout(timer);
+    try {
+      const answer = await fetch("/api/state", { cache: "no-store", signal: AbortSignal.timeout(5000) });
+      if (!answer.ok) throw new Error(answer.status);
+      show(await answer.json());
+      lastOk = Date.now();
+      $("lost").hidden = true;
+    } catch {
+      const min = Math.floor((Date.now() - lastOk) / 60000);
+      $("lost").textContent = `Bilgisayara ulaşılamıyor. Gördüğünüz bilgi ${min < 1 ? "az önceye" : `${min} dakika öncesine`} ait.`;
+      $("lost").hidden = false;
+    }
+    if (!document.hidden) timer = setTimeout(load, 3000);
+  }
+  document.addEventListener("visibilitychange", () => document.hidden ? clearTimeout(timer) : load());
+  load();
+</script>
+</body>
+</html>

@@ -17,11 +17,38 @@ Uygulamanın iki kullanım şekli vardır:
 
 ### "Elimdeki alet" nasıl karar verir?
 
+- El, yüz ve eşya elenir: "alet değil" olasılığı %50'yi geçen bir kutu hiçbir zaman alet adayı olmaz.
 - Tek kareye güvenmez: alet yaklaşık 1 saniye boyunca aynı ad ile ve yeterli güvenle görülürse kayıt düşer.
 - İki alet arasında kalırsa tahmin yürütmez. "Emin değilim" der ve doğru aleti size sorar.
 - İzleme başlarken görüntüde duran aletler arka plan sayılır, kendiliğinden kaydedilmez.
 - Aynı alet yeniden kaydedilmeden önce en az 5 saniye kadrajdan çıkmış olmalıdır. Böylece bir gösterim iki kez yazılmaz.
 - Yanlış kayıt **Kaydı sil** ya da **Yanlış alet** ile düzeltilir. Tanınmayan alet **Elle kaydet** ile seçilir.
+
+### Atölyede kullanım
+
+| İhtiyaç | Nasıl? |
+|---|---|
+| Aynı aletten birkaç tane var | Listede alete tıklayıp adedini yazın (ya da `configs/inventory_stock.yaml`). Satırda `2 / 4 dışarıda` görünür |
+| Alış mı, iade mi? | **İşlem yönü** seçicisi. **Otomatik** tek adetli alette sırayla alış ve iade yazar. Birden çok adedi olan ve bir kısmı dışarıda duran alette size sorar. **Alış** ve **İade** hep o yönde yazar |
+| Kim aldı? | **Kişi / masa** kutusuna adı yazın, son adlar listeden seçilir. "Gün sonu özeti" ve rapor **Kimde ne var?** tablosunu gösterir |
+| Geri gelmeyen alet | 120 dakikadan uzun dışarıda kalan alet kırmızı olur, süre **Ayarlar**'dan değişir |
+| Ekrana bakmadan anlamak | Alındı, Geri kondu ve Emin değilim için üç ayrı kısa ses (yalnızca Windows, **Ayarlar**'dan kapanır) |
+| Çıkıştaki monitör | **F11** tam ekran eksik panosunu açar, Esc kapatır |
+| Elinizde yalnızca fotoğraf var | **Fotoğrafta dene**: bulunan aletler güven yüzdesiyle listelenir. Siz düğmeye basmadan kayıt düşmez |
+| Telefondan bakmak | `python main.py web` ile açılan, aynı Wi-Fi'den görülen salt okunur sayfa |
+| Küçük ekran, LED ve buzzer | ESP32 veya Arduino'ya `src/firmware/display_serial.ino` yüklenir, **Ayarlar**'da seri port yazılır |
+
+![Tam ekran eksik panosu](assets/ui_kiosk.png)
+
+### Uygulama düzeltmelerinizden öğrenir
+
+"Yanlış alet", "Emin değilim" sorusunun cevabı ve "Elle kaydet" anında aletin yakın plan resmi `data/feedback_captures/` klasöründe saklanır. Resimler bilgisayarınızda kalır, git'e girmez, **Ayarlar**'dan kapatılabilir. Birkaç düzeltme birikince:
+
+```powershell
+python scripts/finetune_from_feedback.py
+```
+
+Yalnızca "hangi alet" modelinin son katmanını birkaç dakikada günceller, eski modeli `models/mta_classifier_old.pt` adıyla saklar ve yeni model atölye fotoğraflarında daha kötüyse hiç değiştirmez.
 
 ---
 
@@ -97,6 +124,11 @@ pip install -r requirements.txt
 | Kendi panonuzun bölgelerini çizin | `python main.py calibrate --source 0` |
 | Yazdırılabilir ArUco işaretçi sayfası üret | `python main.py aruco-sheet` |
 | Gün sonu özet raporunu yazdır/üret | `python main.py report` |
+| Telefondan izlenen web panosunu aç | `python main.py web --port 8080` |
+| Kamerayı 5 saniye dene, sorunu öğren | `python -m src.vision.stream_check 192.168.1.42:8080` |
+| Küçük seri ekranı dene | `python -m src.hardware_bridge COM3` |
+| Tanımayı hızlandır (ONNX) | `pip install onnx onnxruntime` ve ardından `python scripts/export_onnx.py` |
+| Düzeltmelerden öğren | `python scripts/finetune_from_feedback.py` |
 | Testleri çalıştır | `python -m unittest discover -s tests` |
 | Benchmark raporunu üret | `python scripts/run_benchmark.py` |
 
@@ -130,6 +162,8 @@ Model kendi gördüğü fotoğraflarla ölçülürse sonuç yanıltıcı dereced
 | Eli boş gösterme (56 gösterim) | 55'inde kayıt düşmedi, 1 yanlış kayıt |
 | Dağınık tezgah fotoğrafları (25 fotoğraf, 90 alet) | Aletlerin %71'i bulundu, bulunanların %95'i doğru adlandırıldı |
 
+"Alet değil" eşiği eklendikten sonra aynı gösterimler yeniden oynatıldı: doğru ve yanlış kayıt sayısı aynı kaldı, eli boş 52 gösterimde gereksiz soru 4'ten 1'e indi.
+
 Kayıt düştüğünde 86 kaydın 84'ü doğruydu (%98). Uygulama emin olamadığında yanlış yazmak yerine sorar.
 
 **Sınırlar:**
@@ -139,6 +173,18 @@ Kayıt düştüğünde 86 kaydın 84'ü doğruydu (%98). Uygulama emin olamadı�
 - En çok karışanlar: Yan Keski (Düz Burun Pense ve Kargaburun ile), Hantek Osiloskop (güç kaynağı ile) ve Lehim Dumanı Emici (Parça Kutusu ile).
 
 Depodaki model, aynı yöntemle bu sefer 91 fotoğrafın **tamamıyla** eğitildi. Bu fotoğraflardaki 315 aletin %95'ini buluyor ve bulduklarının %99'unu doğru adlandırıyor, 46 çeşidin hiçbiri dışarıda kalmıyor. Her çeşit birer kez "eline alma" sahnesinde gösterildiğinde 46 aletin 43'ü doğru kaydedildi, Düz Burun Pense için soru sordu, Yan Keski ve Kargaburun görülmedi, yanlış kayıt olmadı. Model bu fotoğrafları gördüğü için bu sayılar başarı ölçüsü değil, veri setinin tamamının öğrenildiğinin kontrolüdür. Yeni fotoğraf veya kısa video eklendikçe başarı artar, en değerlisi aletin elde tutulduğu 5-10 saniyelik çekimlerdir. Ayrıntılar: [docs/VERI_SETI_VE_YOLO_EGITIMI.md](docs/VERI_SETI_VE_YOLO_EGITIMI.md).
+
+### Hız (ekran kartı olmadan)
+
+4 çekirdekli bir bulut işlemcisinde `scripts/evaluate_recognition.py --video` ile ölçülen ortanca süreler. Sabit kamera, tezgahta 10 alet adayı:
+
+| | Kare başına süre | Saniyede kare |
+| :--- | ---: | ---: |
+| PyTorch, her kutu her karede sınıflandırılırsa | 217 ms | 4,5 |
+| PyTorch, değişmeyen yerler hatırlanınca (kurulumdan çıktığı hâl) | 126 ms | 7,8 |
+| ONNX Runtime ile birlikte (isteğe bağlı) | **69 ms** | **14,1** |
+
+Arka planda duran ve görünümü değişmeyen kutular önceki cevabını korur, böylece kare başına 10,2 yerine 2,8 yakın plan sınıflandırılır. Tanıma sonuçları aynıdır.
 
 ---
 
@@ -172,6 +218,7 @@ atolye_cv_takip/
 ├── requirements.txt                     # Python bağımlılıkları
 ├── configs/
 │   ├── default_config.yaml              # Varsayılan uygulama ayarları
+│   ├── inventory_stock.yaml             # Her aletten atölyede kaç tane var
 │   ├── demo_zones.json                  # Pano demosunun 6 bölgesi
 │   ├── mta_yolo_data.yaml               # Gerçek fotoğraflar (ölçüm için), 46 sınıf
 │   ├── mta_yolo_train.yaml              # Üretilen eğitim seti, 46 sınıf
@@ -189,15 +236,26 @@ atolye_cv_takip/
 │   ├── visualizer.py                    # Görüntü üzerindeki kutu ve etiketler
 │   ├── ui_app.py                        # Masaüstü uygulaması
 │   ├── hand_panel.py                    # Tanınan alet kartı ve alet seçme penceresi
+│   ├── photo_panel.py                   # "Fotoğrafta dene" sonuç listesi
+│   ├── stock_panel.py                   # İşlem yönü, kişi seçici ve adet penceresi
+│   ├── settings_dialog.py               # "Ayarlar" penceresi
+│   ├── kiosk.py                         # Tam ekran eksik panosu (F11)
+│   ├── borrowers.py                     # Kişi adları, gecikme, "Kimde ne var?"
+│   ├── feedback.py                      # Düzeltmelerin resmini saklar
+│   ├── sound.py                         # Kısa sesler (Windows)
+│   ├── web_panel.py, web_panel.html     # Telefondan izlenen salt okunur sayfa
+│   ├── hardware_bridge.py               # Küçük ekrana seri porttan durum gönderir
 │   ├── calibrator.py                    # Pano bölgelerini çizme penceresi
 │   ├── theme.py, palette.py             # Arayüz bileşenleri, renkler ve yazılar
-│   ├── vision/stream_check.py           # Boş (sonraki faz için ayrılmış)
-│   ├── firmware/display_serial.ino      # Boş (sonraki faz için ayrılmış)
+│   ├── vision/stream_check.py           # Kamera bağlantı testi
+│   ├── firmware/display_serial.ino      # ESP32 / Arduino ekran, LED ve buzzer kodu
 │   └── detectors/
 │       ├── base.py                      # BaseDetector soyut sınıfı
 │       ├── roi_detector.py              # LAB CLAHE + SSIM + Canny + HSV çoklu ipucu
 │       ├── yolo_detector.py             # Aletin yerini bulur, bölgelerle eşleştirir
 │       ├── tool_classifier.py           # Yakın plandan hangi alet olduğunu söyler
+│       ├── onnx_models.py               # Aynı modeller ONNX Runtime ile (isteğe bağlı)
+│       ├── reuse.py                     # Değişmeyen yerlerin cevabını hatırlar
 │       └── hybrid_detector.py           # ROI + YOLO hibrit füzyon katmanı
 ├── models/
 │   ├── mta_best.pt                      # "Alet nerede" modeli
@@ -208,7 +266,9 @@ atolye_cv_takip/
 │   ├── build_yolo_training_set.py       # Aletleri ele ve odaya yerleştirerek eğitim seti üretir
 │   ├── train_yolo_local.py              # "Alet nerede" modelini eğitir
 │   ├── train_tool_classifier.py         # "Hangi alet" modelini eğitir
-│   ├── evaluate_recognition.py          # Gerçek fotoğraflarda başarıyı ölçer
+│   ├── finetune_from_feedback.py        # Modeli kullanıcının düzeltmeleriyle günceller
+│   ├── export_onnx.py                   # Hızlı ONNX kopyalarını üretir
+│   ├── evaluate_recognition.py          # Gerçek fotoğraflarda başarıyı ve hızı ölçer
 │   ├── generate_demo_scenario.py        # Pano demo videosu ve yer gerçeği üretici
 │   └── run_benchmark.py                 # Pano takibi benchmark aracı
 ├── data/
@@ -218,7 +278,7 @@ atolye_cv_takip/
 ├── assets/                              # Ekran görüntüleri, katalog, ArUco sayfası, alet resimleri (tools/)
 ├── notebooks/
 │   └── MTA_YOLOv8_Training_Colab.ipynb  # Google Colab eğitim defteri
-├── tests/                               # stdlib unittest testleri
+├── tests/                               # stdlib unittest testleri (GitHub'da her PR'da koşar)
 └── docs/                                # Teknik belgeler ve sunum notları
 ```
 
@@ -246,8 +306,9 @@ Bu sürümdeki özellik dalları: `feat/cv-engine`, `feat/stream-logger`, `feat/
 
 ## Bilinen Sınırlar (Sunum Notu)
 
-- Mevcut demo sadece bilgisayar ve telefon kamerası üzerinden çalışır; bağımsız gömülü donanım (220V / RTC / küçük ekran / endüstriyel kutu) sürümü sonraki fazdır.
-- **Aynı türden iki alet ayırt edilemez.** İki özdeş tornavida varsa ikisi de aynı satıra yazılır. Tek tek izlemek için alete işaret (ArUco/QR etiketi) gerekir.
+- Görüntü işleme bilgisayarda yapılır; bilgisayarsız çalışan gömülü sürüm (220V / RTC / endüstriyel kutu) sonraki fazdır. `src/firmware/display_serial.ino` ESP32 ve Arduino Uno için derlendi, ekran çıktısı bilgisayarda sınandı, **gerçek kart üzerinde henüz denenmedi**.
+- **Aynı türden iki alet birbirinden ayırt edilemez.** Dört özdeş tornavidanın kaçının dışarıda ve kimde olduğu sayılır, ama hangisinin geri geldiği bilinmez: iadede aynı kişinin, yoksa en uzun süredir dışarıda olanın kaydı kapanır. Tek tek izlemek için alete işaret (ArUco/QR etiketi) gerekir.
+- Web panosunun şifresi yoktur, aynı ağdaki herkes alet ve kişi adlarını görebilir. Dışarıdaki aletler listesi "Elimdeki alet" modunun kayıtlarından gelir, pano modunun olayları yalnızca "Son olaylar"da görünür.
 - Veri setinde aletlerin **elde tutulurken çekilmiş fotoğrafı yoktur**. Elde tutma görüntüleri yapay olarak üretilmiştir, canlı kamerada başarı bu yüzden daha düşük olabilir. En çok kazandıracak ek veri, her aletin elde çevrilerek çekilmiş 5-10 saniyelik videosudur.
 - Pano takibi sabit kamera açısı ve tutarlı ışık altında en kararlı sonucu verir. ROI modu yalnızca *var/yok* bilgisini izler.
 - Atölye fotoğrafları (`data/mta_dataset_raw/`) ve modeller (`models/`) depoya dahildir, yani depo herkese açıksa herkes tarafından görülebilir. Kayıtlar (`data/logs/`) `.gitignore` kapsamındadır.

@@ -13,13 +13,14 @@ import cv2
 import numpy as np
 
 from src.alignment import BoardAligner, generate_aruco_sheet
+from src.borrowers import clean_name
 from src.camera import CameraStream
-from src.config import AppConfig, load_config, load_zones
+from src.config import AppConfig, load_config, load_stock, load_zones
 from src.detectors import create_detector
-from src.handheld import HAND_NOTE, HAND_SCAN_CONF, HandheldSession
+from src.handheld import HAND_NOTE, HAND_SCAN_CONF, HandheldSession, HandPhase, TransactionMode
 from src.logger import EventLogger
 from src.models import DetectionResult, ItemEvent, ItemState, TrackedItemStatus
-from src.palette import EVENT_STYLE
+from src.palette import EVENT_STYLE, format_duration
 from src.paths import (
     DEFAULT_CONFIG_PATH,
     DEMO_REFERENCE,
@@ -281,6 +282,8 @@ def _run_hand_pipeline(
     output_video: Optional[Path] = None,
     realtime_file: bool = False,
     target_fps: float = 15.0,
+    direction: str = "auto",
+    borrower: str = "",
 ) -> int:
     """Log the tools a person holds up to the camera, without the desktop window."""
     from src.detectors import YOLODetector
@@ -288,8 +291,15 @@ def _run_hand_pipeline(
     if isinstance(source, str) and not is_stream_url(source) and not Path(source).is_file():
         print(f"[HATA] Kaynak dosya bulunamadı: {source}")
         return 1
+    config = load_config(LOCAL_CONFIG_PATH)  # amounts and limits set in the app count here too
     try:
-        detector = YOLODetector(weights_path=yolo_weights, free_placement=True)
+        detector = YOLODetector(
+            weights_path=yolo_weights,
+            free_placement=True,
+            none_veto_thresh=config.none_veto_thresh,
+            min_margin_over_none=config.min_margin_over_none,
+            runtime=config.runtime,
+        )
     except ImportError:
         print("[HATA] 'hand' modu için ultralytics gerekli: pip install -r requirements.txt")
         return 1
@@ -298,14 +308,19 @@ def _run_hand_pipeline(
         return 1
 
     logger = EventLogger(log_dir=log_dir, session_name="cli_hand")
-    session = HandheldSession(logger.get_items_out(HAND_NOTE))
+    session = HandheldSession(
+        logger.get_open_borrows(HAND_NOTE),
+        stock=load_stock(config.stock),
+        mode=TransactionMode(direction),
+        borrower=clean_name(borrower, config.recent_borrowers),
+    )
     visualizer = FrameVisualizer()
     stream = CameraStream(source=source, target_fps=target_fps, loop_video=False, realtime_file=realtime_file)
     base = datetime.now().replace(microsecond=0)
     writer: Optional[cv2.VideoWriter] = None
     events: List[ItemEvent] = []
     preview: Optional[np.ndarray] = None
-    frames, t0 = 0, time.perf_counter()
+    frames, t0, asked = 0, time.perf_counter(), False
     try:
         stream.start()
         while max_frames is None or frames < max_frames:
@@ -313,10 +328,17 @@ def _run_hand_pipeline(
             if not ok or frame is None:
                 break
             now = datetime.fromtimestamp(base.timestamp() + float(ts_sec))
-            for event in session.update(detector.scan(frame, conf=HAND_SCAN_CONF, alternatives=True), float(ts_sec), now):
+            found = detector.scan(
+                frame, conf=HAND_SCAN_CONF, alternatives=True, background=session.background_boxes, t=float(ts_sec)
+            )
+            for event in session.update(found, float(ts_sec), now):
                 logger.log_events([event])
                 events.append(event)
                 print(f"  {event.timestamp:%H:%M:%S}  {EVENT_STYLE[event.event_type][1]:<11} {event.item_name}")
+            if session.view.phase == HandPhase.DIRECTION and not asked:
+                name = display_name(session.view.class_id or "")
+                print(f"  {now:%H:%M:%S}  Kaydedilmedi {name}: {session.view.message} --direction take veya return kullanın.")
+            asked = session.view.phase == HandPhase.DIRECTION
             rendered = visualizer.render_hand(frame, session.view)
             if preview is None or session.view.event is not None:
                 preview = rendered
@@ -343,7 +365,7 @@ def _run_hand_pipeline(
         write_image(save_preview, preview)
         print(f"[OK] Önizleme kaydedildi: {save_preview}")
     print(f"[OK] {frames} kare işlendi, {len(events)} olay kaydedildi ({frames / (time.perf_counter() - t0):.1f} FPS)")
-    out = ", ".join(display_name(c) for c in session.out_since) or "yok"
+    out = ", ".join(f"{display_name(c)} ({len(session.units_out(c))} adet)" for c in session.out_since) or "yok"
     print(f"[OK] Şu an dışarıda: {out}")
     return 0
 
@@ -426,6 +448,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             save_preview=resolve_path(args.save_preview) if args.save_preview else None,
             output_video=resolve_path(args.output_video) if args.output_video else None,
             realtime_file=args.realtime,
+            direction=args.direction,
+            borrower=args.borrower,
         )
     return _run_pipeline(
         source=src,
@@ -479,6 +503,8 @@ def _cmd_report(args: argparse.Namespace) -> int:
         statuses=statuses,
         target_date=args.date,
         export_markdown=True,
+        overdue_minutes=load_config(LOCAL_CONFIG_PATH).overdue_minutes,
+        units_out=[(display_name(b.class_id), b) for b in logger.get_open_borrows(HAND_NOTE)],
     )
     events = logger.get_recent_events(limit=args.limit)
     logger.close()
@@ -492,11 +518,19 @@ def _cmd_report(args: argparse.Namespace) -> int:
     print(f"  Ortalama Eksik Süresi  : {summary.get('avg_missing_sec', 0.0):.1f} sn")
     print(f"  Dışa Aktarılan Dosya   : {summary.get('report_path', '-')}")
     print("-" * 72)
+    print("  Kimde ne var?")
+    for unit in summary["who_has_what"]:
+        late = "  GECİKTİ" if unit["overdue"] else ""
+        print(f"    {unit['borrower']:<20} {unit['name']:<28} {format_duration(unit['out_sec'])}{late}")
+    if not summary["who_has_what"]:
+        print("    Kayıtlara göre kimsede alet yok.")
+    print("-" * 72)
     if events:
         print(f"  Son {len(events)} olay:")
         for ev in events:
             dur = f"{ev.duration_sec:.1f} sn" if ev.duration_sec is not None else "-"
-            print(f"    [{ev.timestamp.strftime('%Y-%m-%d %H:%M:%S')}] {ev.event_type.value:<13} {ev.item_name} ({dur})")
+            who = f", {ev.borrower}" if ev.borrower else ""
+            print(f"    [{ev.timestamp.strftime('%Y-%m-%d %H:%M:%S')}] {ev.event_type.value:<13} {ev.item_name} ({dur}{who})")
     else:
         print("  (Henüz kayıtlı olay bulunmuyor)")
     print("=" * 72 + "\n")
@@ -507,6 +541,37 @@ def _cmd_aruco_sheet(args: argparse.Namespace) -> int:
     out = resolve_path(args.output)
     saved = generate_aruco_sheet(output_path=out, marker_px=args.marker_px)
     print(f"[OK] ArUco işaretçi sayfası oluşturuldu: {saved}")
+    return 0
+
+
+def _cmd_web(args: argparse.Namespace) -> int:
+    from src.web_panel import create_server, lan_addresses, read_state
+
+    cfg = load_config(LOCAL_CONFIG_PATH)
+    log_dir = resolve_path(args.log_dir or cfg.log_dir)
+    logger = EventLogger(log_dir=log_dir, session_name="web")  # creates or updates the tables, then only reading
+    logger.close()
+
+    def state() -> dict:
+        now_cfg = load_config(LOCAL_CONFIG_PATH)  # settings changed in the app count at once
+        return read_state(logger.db_path, now_cfg.overdue_minutes, load_stock(now_cfg.stock), datetime.now())
+
+    try:
+        server = create_server(args.host, args.port, state)
+    except OSError as exc:
+        print(f"[HATA] {args.port} numaralı port açılamadı ({exc}). Başka bir numara deneyin: python main.py web --port 8090")
+        return 1
+    print("Web panosu açık. Aynı Wi-Fi ağındaki telefondan şu adresi açın:")
+    for address in lan_addresses() if args.host in ("0.0.0.0", "") else [args.host]:
+        print(f"  http://{address}:{server.server_port}")
+    print(f"  http://localhost:{server.server_port} (bu bilgisayar)")
+    print("Windows güvenlik duvarı sorarsa özel ağlar için izin verin. Kapatmak için Ctrl+C.", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
     return 0
 
 
@@ -543,6 +608,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--reference", default="data/demo/mta_reference.png")
     p_run.add_argument("--mode", choices=GUI_MODES, default="roi")
     p_run.add_argument("--yolo-weights", default="models/mta_best.pt")
+    p_run.add_argument(
+        "--direction", choices=[m.value for m in TransactionMode], default="auto",
+        help="hand modu: auto (al/iade sırayla), take (hep alış), return (hep iade)",
+    )
+    p_run.add_argument("--borrower", default="", help="hand modu: aletleri alan kişi veya masa")
     p_run.add_argument("--no-aruco", action="store_true")
     p_run.add_argument("--no-display", action="store_true")
     p_run.add_argument("--realtime", action="store_true")
@@ -565,6 +635,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--zones", default="configs/demo_zones.json")
     p_rep.add_argument("--date", default=None, help="YYYY-AA-GG")
     p_rep.add_argument("--limit", type=int, default=20)
+
+    # web
+    p_web = sub.add_parser("web", help="Telefondan izlemek için salt okunur web panosunu aç")
+    p_web.add_argument("--port", type=int, default=8080)
+    p_web.add_argument("--host", default="0.0.0.0", help="Yalnızca bu bilgisayardan açılsın isterseniz 127.0.0.1")
+    p_web.add_argument("--log-dir", default=None, help="Kayıt klasörü (varsayılan: uygulamanın kullandığı)")
 
     # aruco-sheet
     p_aru = sub.add_parser("aruco-sheet", help="Yazdırılabilir ArUco işaretçi sayfası üret")
@@ -595,6 +671,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _cmd_calibrate(args)
     if args.command == "report":
         return _cmd_report(args)
+    if args.command == "web":
+        return _cmd_web(args)
     if args.command == "aruco-sheet":
         return _cmd_aruco_sheet(args)
 

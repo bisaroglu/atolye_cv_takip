@@ -17,6 +17,8 @@ from src.palette import BAD, BG, BUSY, INK, MUTED, OK, STATE_STYLE, TEXT, WARN, 
 from src.tool_catalog import display_name
 
 Box = Tuple[int, int, int, int]
+# Labels grow at most this much. A 4000 px photo in a 700 px panel needs about 4.
+MAX_TEXT_SCALE = 12.0
 RGB = Tuple[int, int, int]
 
 _FONT_CANDIDATES_REGULAR = (
@@ -56,6 +58,19 @@ class FrameVisualizer:
         # >1 enlarges labels when the frame will be shown scaled down (desktop panel)
         self.text_scale = text_scale
 
+    def fit_text(self, frame_size: Tuple[int, int], view_size: Tuple[int, int], ui_scale: float = 1.0) -> None:
+        """Choose text_scale so that labels keep their normal size when a (width, height) frame is
+        shown scaled to fit the view. Call it before rendering."""
+        shown = min(view_size[0] / frame_size[0], view_size[1] / frame_size[1])
+        self.text_scale = ui_scale / max(1e-6, shown * self._base_scale(frame_size[0]))
+
+    @staticmethod
+    def _base_scale(width: int) -> float:
+        return max(0.75, min(1.4, width / 1280.0))
+
+    def _text_size(self, width: int) -> float:
+        return self._base_scale(width) * max(0.6, min(MAX_TEXT_SCALE, self.text_scale))
+
     def render(
         self,
         frame_bgr: np.ndarray,
@@ -74,8 +89,7 @@ class FrameVisualizer:
             return frame_bgr
 
         h, w = frame_bgr.shape[:2]
-        scale = max(0.75, min(1.4, w / 1280.0))
-        ts = scale * max(0.6, min(2.5, self.text_scale))
+        scale, ts = self._base_scale(w), self._text_size(w)
         hud_h = int(round(46 * scale)) if self.show_hud else 0
 
         base_img = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)).convert("RGBA")
@@ -109,13 +123,11 @@ class FrameVisualizer:
                     detail = f"%{int(round(max(0.0, min(1.0, float(score))) * 100))}"
             self._draw_tag(draw, box, st.name, detail, color, ts, w, h, hud_h, strong=not calm)
 
-        for det in raw_detections or []:
-            bbox = det.get("bbox")
-            if not bbox or len(bbox) != 4:
-                continue
-            color = hex_to_rgb(BUSY)
-            box = self._clip_box(bbox, w, h, hud_h)
+        found = [(self._clip_box(d["bbox"], w, h, hud_h), d) for d in raw_detections or [] if len(d.get("bbox") or ()) == 4]
+        color = hex_to_rgb(BUSY)
+        for box, _ in found:
             self._draw_zone(draw, box, color, ts, fill_alpha=0, emphasis=True)
+        for box, det in found:  # after all outlines, so that no box covers the name of another one
             name = str(det.get("display_name") or det.get("class_name") or "Nesne")
             conf = int(round(max(0.0, min(1.0, float(det.get("conf", 0.0)))) * 100))
             self._draw_tag(draw, box, name, f"%{conf}", color, ts, w, h, hud_h, below=True)
@@ -132,7 +144,7 @@ class FrameVisualizer:
         frame = cv2.flip(frame_bgr, 1) if mirror else frame_bgr
         if view is None or view.bbox is None:
             return frame
-        ts = max(0.75, min(1.4, w / 1280.0)) * max(0.6, min(2.5, self.text_scale))
+        ts = self._text_size(w)
         color = BUSY
         if view.phase == HandPhase.LOGGED:
             returned = view.event is not None and view.event.event_type == EventType.RETURNED
@@ -146,7 +158,7 @@ class FrameVisualizer:
         name, score = display_name(view.class_id or ""), f"%{round(view.confidence * 100)}"
         if view.phase == HandPhase.UNSURE:
             name, score = "Emin değilim", ""
-        elif view.event is not None and view.event.notes == MANUAL_NOTE:
+        elif view.event is not None and view.event.notes.startswith(MANUAL_NOTE):
             score = ""
         self._draw_tag(
             draw, box, name, score, hex_to_rgb(color), ts, w, h, 0,
@@ -171,7 +183,7 @@ class FrameVisualizer:
         radius = max(4, int(round(8 * ts)))
         width = max(2, int(round((2.4 if emphasis else 1.6) * ts)))
         draw.rounded_rectangle([x1 - 1, y1 - 1, x2 + 1, y2 + 1], radius=radius + 1, outline=(0, 0, 0, 110), width=width + 2)
-        draw.rounded_rectangle(box, radius=radius, fill=(*color, fill_alpha), outline=(*color, 255), width=width)
+        draw.rounded_rectangle(box, radius=radius, fill=(*color, fill_alpha) if fill_alpha else None, outline=(*color, 255), width=width)
 
     @staticmethod
     def _draw_progress(draw: ImageDraw.ImageDraw, box: Box, color: RGB, ts: float, progress: float) -> None:

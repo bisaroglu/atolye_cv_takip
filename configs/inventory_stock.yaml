@@ -1,0 +1,9 @@
+# Atölyede her aletten kaç adet olduğu ("Elimdeki alet" modu bu sayılara göre "2 / 4 dışarıda" yazar)
+# Alet kimlikleri src/tool_catalog.py dosyasındadır. Uygulamada bir alete tıklayıp adedi değiştirmek de
+# mümkündür; o değişiklikler configs/local_config.yaml dosyasına yazılır ve buradaki sayının yerine geçer.
+
+# Aşağıda yazmayan aletlerin adedi
+default: 1
+
+stock_count:
+  izeltas_tornavida: 4

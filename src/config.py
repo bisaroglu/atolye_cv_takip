@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, fields
+import logging
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import yaml
 
+from src.borrowers import clean_name
 from src.models import ZoneSpec
+from src.paths import resolve_path
+from src.tool_catalog import CLASS_NAMES
+
+STOCK_FILE = "configs/inventory_stock.yaml"
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -21,12 +29,23 @@ class AppConfig:
     reference_path: str = "data/demo/mta_reference.png"
     detector_mode: str = "roi"
     yolo_weights: str = "models/mta_best.pt"
+    runtime: str = "auto"  # "auto", "torch" or "onnx": what runs the models, see scripts/export_onnx.py
     use_aruco: bool = True
     missing_confirm_sec: float = 3.0
     return_confirm_sec: float = 2.0
     log_dir: str = "data/logs"
     target_fps: float = 15.0
     loop_video: bool = False
+    none_veto_thresh: float = 0.5  # explained in src/detectors/tool_classifier.py
+    min_margin_over_none: float = -0.2
+    borrower: str = ""  # person or bench that takes the next tool
+    recent_borrowers: List[str] = field(default_factory=list)
+    overdue_minutes: float = 120.0  # a tool that is out longer is highlighted; 0 switches this off
+    sound: bool = True  # short tones for taken, returned and unsure (Windows only)
+    serial_port: str = ""  # small display (src/hardware_bridge.py): "", "auto" or a port such as "COM3"
+    save_feedback: bool = True  # keep close-ups of corrected tools for training
+    feedback_dir: str = "data/feedback_captures"
+    stock: Dict[str, int] = field(default_factory=dict)  # changes made in the app to configs/inventory_stock.yaml
 
 
 _CONFIG_FIELDS = {f.name for f in fields(AppConfig)}
@@ -120,6 +139,9 @@ def load_config(path: Optional[Union[str, Path]] = None) -> AppConfig:
         filtered["use_aruco"] = bool(filtered["use_aruco"])
     if "loop_video" in filtered:
         filtered["loop_video"] = bool(filtered["loop_video"])
+    for key in ("save_feedback", "sound"):
+        if key in filtered:
+            filtered[key] = bool(filtered[key])
     if "missing_confirm_sec" in filtered:
         filtered["missing_confirm_sec"] = float(filtered["missing_confirm_sec"])
     if "return_confirm_sec" in filtered:
@@ -127,7 +149,40 @@ def load_config(path: Optional[Union[str, Path]] = None) -> AppConfig:
     if "target_fps" in filtered:
         filtered["target_fps"] = float(filtered["target_fps"])
 
+    for key in ("none_veto_thresh", "min_margin_over_none"):
+        if key in filtered:
+            filtered[key] = float(filtered[key])
+    if "overdue_minutes" in filtered:
+        filtered["overdue_minutes"] = max(0.0, float(filtered["overdue_minutes"]))
+    if "borrower" in filtered:
+        filtered["borrower"] = clean_name(filtered["borrower"] or "")
+    if "recent_borrowers" in filtered:
+        filtered["recent_borrowers"] = [clean_name(n) for n in filtered["recent_borrowers"] or [] if clean_name(n)]
+    if "stock" in filtered:
+        filtered["stock"] = _stock_counts(filtered["stock"])
+
     return AppConfig(**filtered)
+
+
+def _stock_counts(raw: Any) -> Dict[str, int]:
+    """Whole numbers from 1 up for known tools; anything else is ignored with a warning."""
+    counts: Dict[str, int] = {}
+    for cls, value in (raw.items() if isinstance(raw, dict) else ()):
+        if cls in CLASS_NAMES and isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+            counts[cls] = value
+        else:
+            logger.warning("Stok adedi atlandı (tanınmayan alet veya geçersiz sayı): %s: %r", cls, value)
+    return counts
+
+
+def load_stock(overrides: Optional[Dict[str, int]] = None, path: Union[str, Path] = STOCK_FILE) -> Dict[str, int]:
+    """How many units of every tool the workshop owns: the stock file, then the user's own changes."""
+    stock_path = resolve_path(path)
+    data = yaml.safe_load(stock_path.read_text(encoding="utf-8")) if stock_path.is_file() else None
+    data = data if isinstance(data, dict) else {}
+    default = data.get("default", 1)
+    default = default if isinstance(default, int) and default >= 1 else 1
+    return {**dict.fromkeys(CLASS_NAMES, default), **_stock_counts(data.get("stock_count")), **_stock_counts(overrides)}
 
 
 def save_config(cfg: AppConfig, path: Union[str, Path]) -> Path:

@@ -18,6 +18,9 @@ env/
 # Runtime logs & generated snapshots
 data/logs/
 
+# Pictures of corrections made in the app: they show the user's workshop and hands
+data/feedback_captures/
+
 # Trained model weights (place locally or download from Colab/Drive)
 models/*.pt
 models/*.onnx

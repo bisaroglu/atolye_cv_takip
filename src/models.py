@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 
 class ItemState(str, Enum):
@@ -100,6 +100,16 @@ class DetectionResult:
             )
 
 
+@dataclass(frozen=True)
+class BorrowRecord:
+    """One unit of a tool that is currently out. A tool with several units can have several records."""
+
+    record_id: str
+    class_id: str
+    taken_at: datetime
+    borrower: str = ""
+
+
 @dataclass
 class TrackedItemStatus:
     """Debounced temporal tracking status for UI rendering and reporting."""
@@ -114,6 +124,8 @@ class TrackedItemStatus:
     last_taken_at: Optional[datetime] = None
     total_taken_count: int = 0
     total_missing_sec: float = 0.0
+    stock_count: int = 1  # units the workshop owns
+    units_out: List[BorrowRecord] = field(default_factory=list)  # one record per unit that is out
 
 
 @dataclass
@@ -128,3 +140,5 @@ class ItemEvent:
     duration_sec: Optional[float] = None
     zone_bbox: Optional[Tuple[int, int, int, int]] = None
     notes: str = ""
+    borrower: str = ""  # person or bench that has (or had) the item
+    record_id: str = ""  # ties a GERI_KONDU event to the ALINDI event of the same unit
