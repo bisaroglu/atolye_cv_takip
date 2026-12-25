@@ -1,17 +1,28 @@
-"""UTF-8-SIG CSV, SQLite, snapshot, and daily Turkish Markdown event logger."""
+"""UTF-8-SIG CSV, SQLite, snapshot, and daily Turkish Markdown event logger.
+
+SQLite is the source of truth. The CSV files are a copy for Excel: when a day's file cannot be
+written (Excel keeps it locked while it is open), the events are safe in SQLite and the file
+catches up with the next event.
+"""
 
 from __future__ import annotations
 
 import csv
+import io
 import json
+import logging
+import os
 import sqlite3
+import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
-from src.models import EventType, ItemEvent, ItemState, TrackedItemStatus
+from src.models import BorrowRecord, EventType, ItemEvent, ItemState, TrackedItemStatus
 from src.paths import resolve_path
+
+log = logging.getLogger(__name__)
 
 CSV_COLUMNS = [
     "timestamp",
@@ -23,7 +34,14 @@ CSV_COLUMNS = [
     "duration_sec",
     "zone_bbox",
     "notes",
+    "borrower",
 ]
+_CSV_KEY = [CSV_COLUMNS.index(c) for c in ("timestamp", "item_id", "event_type", "borrower")]
+# Columns added after the first release: old databases get them on the first start
+_ADDED_COLUMNS = {"borrower": "TEXT DEFAULT ''", "record_id": "TEXT DEFAULT ''"}
+_EVENT_COLUMNS = (
+    "timestamp, session, item_id, item_name, event_type, confidence, duration_sec, zone_bbox, notes, borrower, record_id"
+)
 
 
 def _format_bbox(bbox: Optional[Tuple[int, int, int, int]]) -> str:
@@ -63,6 +81,58 @@ def _state_str(state: Union[ItemState, str]) -> str:
     return str(state)
 
 
+def _write_atomically(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """Replace a file in one step: a crash or power cut leaves the old or the new file, never half of one."""
+    handle, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding=encoding, newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _csv_text(rows: Iterable[Sequence[Any]]) -> str:
+    buffer = io.StringIO(newline="")
+    csv.writer(buffer).writerows(rows)
+    return buffer.getvalue()
+
+
+def _csv_row(row: Dict[str, Any]) -> List[Any]:
+    """One event the way it is written to the CSV."""
+    duration = row["duration_sec"]
+    return [
+        row["timestamp"],
+        row["session"],
+        row["item_id"],
+        row["item_name"],
+        row["event_type"],
+        f"{float(row['confidence']):.4f}",
+        "" if duration is None else f"{float(duration):.2f}",
+        row["zone_bbox"] or "",
+        row["notes"] or "",
+        row["borrower"] or "",
+    ]
+
+
+def _event_from_row(row: sqlite3.Row) -> ItemEvent:
+    return ItemEvent(
+        timestamp=datetime.fromisoformat(row["timestamp"]),
+        item_id=str(row["item_id"]),
+        item_name=str(row["item_name"]),
+        event_type=_parse_event_type(str(row["event_type"])),
+        confidence=float(row["confidence"]),
+        duration_sec=None if row["duration_sec"] is None else float(row["duration_sec"]),
+        zone_bbox=_parse_bbox(row["zone_bbox"]),
+        notes=str(row["notes"] or ""),
+        borrower=str(row["borrower"] or ""),
+        record_id=str(row["record_id"] or ""),
+    )
+
+
 class EventLogger:
     """Persists inventory events to UTF-8-SIG CSV, SQLite, snapshots, and daily reports."""
 
@@ -80,6 +150,7 @@ class EventLogger:
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._closed = False
+        self._csv_queue: Dict[str, List[Tuple[bool, List[Any]]]] = {}  # day -> (delete?, row) still to be written
         self._init_db()
 
     def __enter__(self) -> "EventLogger":
@@ -91,6 +162,9 @@ class EventLogger:
     def _init_db(self) -> None:
         with self._lock:
             cur = self._conn.cursor()
+            # WAL keeps the file intact through a power cut and lets the web panel read while we write
+            cur.execute("PRAGMA journal_mode=WAL")
+            cur.execute("PRAGMA synchronous=NORMAL")
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS events (
@@ -104,10 +178,16 @@ class EventLogger:
                     confidence REAL NOT NULL,
                     duration_sec REAL,
                     zone_bbox TEXT,
-                    notes TEXT
+                    notes TEXT,
+                    borrower TEXT DEFAULT '',
+                    record_id TEXT DEFAULT ''
                 )
                 """
             )
+            present = {row["name"] for row in cur.execute("PRAGMA table_info(events)")}
+            for column, kind in _ADDED_COLUMNS.items():
+                if column not in present:
+                    cur.execute(f"ALTER TABLE events ADD COLUMN {column} {kind}")
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_events_date ON events(event_date)"
             )
@@ -132,88 +212,87 @@ class EventLogger:
     def _csv_path_for_date(self, date_str: str) -> Path:
         return self.log_dir / f"events_{date_str}.csv"
 
-    def _write_csv_rows(self, rows_by_date: Dict[str, List[List[Any]]]) -> None:
-        for date_str, rows in rows_by_date.items():
+    def _queue_csv(self, record: Dict[str, Any], delete: bool = False) -> None:
+        self._csv_queue.setdefault(record["event_date"], []).append((delete, _csv_row(record)))
+
+    def _flush_csv(self) -> None:
+        """Bring the day files up to date. What cannot be written stays queued. The caller holds the lock."""
+        for date_str in sorted(self._csv_queue):
             csv_path = self._csv_path_for_date(date_str)
-            is_new = not csv_path.exists() or csv_path.stat().st_size == 0
-            # Write UTF-8-SIG BOM only when creating the file; append plain UTF-8 afterwards
-            # so Excel detects UTF-8 Turkish characters cleanly with no embedded mid-file BOMs.
-            encoding = "utf-8-sig" if is_new else "utf-8"
-            mode = "w" if is_new else "a"
-            with csv_path.open(mode, encoding=encoding, newline="") as f:
-                writer = csv.writer(f)
-                if is_new:
-                    writer.writerow(CSV_COLUMNS)
-                writer.writerows(rows)
+            try:
+                self._apply_to_csv(csv_path, self._csv_queue[date_str])
+                del self._csv_queue[date_str]
+            except OSError as exc:  # Excel locks a file while it is open
+                log.warning("CSV yazılamadı, kayıtlar veritabanında: %s (%s)", csv_path.name, exc)
 
-    def _event_to_records(
-        self, event: ItemEvent
-    ) -> Tuple[str, List[Any], Tuple[Any, ...]]:
+    @staticmethod
+    def _apply_to_csv(csv_path: Path, changes: List[Tuple[bool, List[Any]]]) -> None:
+        rows: List[List[Any]] = [CSV_COLUMNS]
+        if csv_path.exists() and csv_path.stat().st_size > 0:
+            only_new = not any(delete for delete, _ in changes)
+            with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+                reader = csv.reader(f)
+                current = next(reader, []) == CSV_COLUMNS
+                if not (only_new and current):
+                    # Files of older versions have fewer columns
+                    rows += [row + [""] * (len(CSV_COLUMNS) - len(row)) for row in reader]
+            if only_new and current:
+                with csv_path.open("a", encoding="utf-8", newline="") as f:
+                    f.write(_csv_text(row for _, row in changes))
+                return
+        for delete, row in changes:
+            if not delete:
+                rows.append(row)
+                continue
+            for i in range(len(rows) - 1, 0, -1):
+                if [rows[i][k] for k in _CSV_KEY] == [row[k] for k in _CSV_KEY]:
+                    del rows[i]
+                    break
+        # The BOM makes Excel read Turkish characters correctly
+        _write_atomically(csv_path, _csv_text(rows), "utf-8-sig")
+
+    @property
+    def csv_waiting(self) -> List[str]:
+        """Names of CSV files that are behind SQLite, usually because Excel has them open."""
+        return [self._csv_path_for_date(d).name for d in sorted(self._csv_queue)]
+
+    def _event_record(self, event: ItemEvent) -> Dict[str, Any]:
         ts = event.timestamp if isinstance(event.timestamp, datetime) else datetime.now()
-        date_str = ts.strftime("%Y-%m-%d")
-        ts_iso = ts.isoformat(timespec="seconds")
-        ev_type = _event_type_str(event.event_type)
-        bbox_str = _format_bbox(event.zone_bbox)
-        dur_val = float(event.duration_sec) if event.duration_sec is not None else None
-        dur_csv = f"{dur_val:.2f}" if dur_val is not None else ""
-        conf_val = float(event.confidence)
-        notes_str = event.notes or ""
-
-        csv_row = [
-            ts_iso,
-            self.session_name,
-            event.item_id,
-            event.item_name,
-            ev_type,
-            f"{conf_val:.4f}",
-            dur_csv,
-            bbox_str,
-            notes_str,
-        ]
-        db_row = (
-            ts_iso,
-            date_str,
-            self.session_name,
-            event.item_id,
-            event.item_name,
-            ev_type,
-            conf_val,
-            dur_val,
-            bbox_str,
-            notes_str,
-        )
-        return date_str, csv_row, db_row
+        return {
+            "timestamp": ts.isoformat(timespec="seconds"),
+            "event_date": ts.strftime("%Y-%m-%d"),
+            "session": self.session_name,
+            "item_id": event.item_id,
+            "item_name": event.item_name,
+            "event_type": _event_type_str(event.event_type),
+            "confidence": float(event.confidence),
+            "duration_sec": None if event.duration_sec is None else float(event.duration_sec),
+            "zone_bbox": _format_bbox(event.zone_bbox),
+            "notes": event.notes or "",
+            "borrower": event.borrower or "",
+            "record_id": event.record_id or "",
+        }
 
     def log_event(self, event: ItemEvent) -> None:
         """Persist a single ItemEvent to CSV and SQLite."""
         self.log_events([event])
 
     def log_events(self, events: List[ItemEvent]) -> None:
-        """Persist multiple ItemEvent objects atomically to CSV and SQLite."""
+        """Persist events: all of them reach SQLite or none does, then the CSV files follow."""
         if not events:
             return
-        rows_by_date: Dict[str, List[List[Any]]] = {}
-        db_rows: List[Tuple[Any, ...]] = []
-
-        for event in events:
-            date_str, csv_row, db_row = self._event_to_records(event)
-            rows_by_date.setdefault(date_str, []).append(csv_row)
-            db_rows.append(db_row)
-
+        records = [self._event_record(event) for event in events]
+        columns = list(records[0])
         with self._lock:
             if self._closed:
                 raise RuntimeError("EventLogger kapatılmış; kayıt yazılamıyor.")
-            self._write_csv_rows(rows_by_date)
-            self._conn.executemany(
-                """
-                INSERT INTO events (
-                    timestamp, event_date, session, item_id, item_name,
-                    event_type, confidence, duration_sec, zone_bbox, notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                db_rows,
-            )
-            self._conn.commit()
+            with self._conn:  # commits, or rolls back when an insert fails
+                self._conn.executemany(
+                    f"INSERT INTO events ({', '.join(columns)}) VALUES ({', '.join(':' + c for c in columns)})", records
+                )
+            for record in records:
+                self._queue_csv(record)
+            self._flush_csv()
 
     def log_check_snapshot(
         self,
@@ -264,41 +343,20 @@ class EventLogger:
             if self._closed:
                 raise RuntimeError("EventLogger kapatılmış; snapshot yazılamıyor.")
 
-            json_path.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
-                writer = csv.writer(f)
-                writer.writerow(
-                    [
-                        "timestamp",
-                        "session",
-                        "item_id",
-                        "name",
-                        "state",
-                        "confidence",
-                        "missing_since",
-                        "bbox",
-                        "total_taken_count",
-                        "total_missing_sec",
-                    ]
-                )
-                for row in items_payload:
-                    writer.writerow(
-                        [
-                            ts_iso,
-                            self.session_name,
-                            row["item_id"],
-                            row["name"],
-                            row["state"],
-                            f"{row['confidence']:.4f}",
-                            row["missing_since"] or "",
-                            _format_bbox(tuple(row["bbox"])) if row["bbox"] else "",
-                            row["total_taken_count"],
-                            f"{row['total_missing_sec']:.2f}",
-                        ]
-                    )
+            _write_atomically(json_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            header = [
+                "timestamp", "session", "item_id", "name", "state", "confidence", "missing_since", "bbox",
+                "total_taken_count", "total_missing_sec",
+            ]
+            table = [
+                [
+                    ts_iso, self.session_name, row["item_id"], row["name"], row["state"], f"{row['confidence']:.4f}",
+                    row["missing_since"] or "", _format_bbox(tuple(row["bbox"])) if row["bbox"] else "",
+                    row["total_taken_count"], f"{row['total_missing_sec']:.2f}",
+                ]
+                for row in items_payload
+            ]
+            _write_atomically(csv_path, _csv_text([header, *table]), "utf-8-sig")
 
             self._conn.execute(
                 """
@@ -329,89 +387,68 @@ class EventLogger:
             if self._closed:
                 return []
             rows = self._conn.execute(
-                """
-                SELECT timestamp, item_id, item_name, event_type, confidence,
-                       duration_sec, zone_bbox, notes
-                FROM events
-                ORDER BY timestamp DESC, id DESC
-                LIMIT ?
-                """,
-                (lim,),
+                f"SELECT {_EVENT_COLUMNS} FROM events ORDER BY timestamp DESC, id DESC LIMIT ?", (lim,)
             ).fetchall()
-
-        events: List[ItemEvent] = []
-        for row in rows:
-            events.append(
-                ItemEvent(
-                    timestamp=datetime.fromisoformat(row["timestamp"]),
-                    item_id=str(row["item_id"]),
-                    item_name=str(row["item_name"]),
-                    event_type=_parse_event_type(str(row["event_type"])),
-                    confidence=float(row["confidence"]),
-                    duration_sec=(
-                        float(row["duration_sec"])
-                        if row["duration_sec"] is not None
-                        else None
-                    ),
-                    zone_bbox=_parse_bbox(row["zone_bbox"]),
-                    notes=str(row["notes"] or ""),
-                )
-            )
-        return events
+        return [_event_from_row(row) for row in rows]
 
     def delete_event(self, event: ItemEvent) -> bool:
         """Remove a wrongly logged event from SQLite and the day's CSV; False if it was not found."""
-        date_str, _csv_row, db_row = self._event_to_records(event)
-        ts_iso, item_id, ev_type = db_row[0], db_row[3], db_row[5]
+        record = self._event_record(event)
         with self._lock:
             if self._closed:
                 raise RuntimeError("EventLogger kapatılmış; kayıt silinemiyor.")
-            cur = self._conn.execute(
-                """
-                DELETE FROM events WHERE id = (
-                    SELECT MAX(id) FROM events WHERE timestamp = ? AND item_id = ? AND event_type = ?
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    DELETE FROM events WHERE id = (
+                        SELECT MAX(id) FROM events
+                        WHERE timestamp = :timestamp AND item_id = :item_id AND event_type = :event_type
+                          AND record_id = :record_id
+                    )
+                    """,
+                    record,
                 )
-                """,
-                (ts_iso, item_id, ev_type),
-            )
-            self._conn.commit()
-
-            csv_path = self._csv_path_for_date(date_str)
-            if csv_path.is_file():
-                with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
-                    rows = list(csv.reader(f))
-                key = [ts_iso, item_id, ev_type]
-                for i in range(len(rows) - 1, 0, -1):
-                    if len(rows[i]) >= 5 and [rows[i][0], rows[i][2], rows[i][4]] == key:
-                        del rows[i]
-                        with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
-                            csv.writer(f).writerows(rows)
-                        break
+            if cur.rowcount > 0:
+                self._queue_csv(record, delete=True)
+                self._flush_csv()
         return cur.rowcount > 0
 
-    def get_items_out(self, note_prefix: str) -> Dict[str, datetime]:
-        """Items whose last taken/returned event says they are out: item_id -> when they were taken.
+    def get_open_borrows(self, note_prefix: str = "") -> List[BorrowRecord]:
+        """Units that are out according to the taken/returned events, oldest first.
 
         Only events whose notes start with `note_prefix` count, so tools logged by hand are not
         mixed up with the ones tracked on the board.
         """
         with self._lock:
             if self._closed:
-                return {}
+                return []
             rows = self._conn.execute(
                 """
-                SELECT item_id, event_type, timestamp FROM events
-                WHERE event_type IN (?, ?) AND notes LIKE ?
+                SELECT id, item_id, event_type, timestamp, borrower, record_id FROM events
+                WHERE event_type IN (?, ?) AND substr(notes, 1, ?) = ?
                 ORDER BY timestamp ASC, id ASC
                 """,
-                (EventType.TAKEN.value, EventType.RETURNED.value, note_prefix + "%"),
+                (EventType.TAKEN.value, EventType.RETURNED.value, len(note_prefix), note_prefix),
             ).fetchall()
-        out: Dict[str, datetime] = {}
+        out: List[BorrowRecord] = []
         for row in rows:
+            cls, borrower, record_id = str(row["item_id"]), str(row["borrower"] or ""), str(row["record_id"] or "")
             if row["event_type"] == EventType.TAKEN.value:
-                out[str(row["item_id"])] = datetime.fromisoformat(row["timestamp"])
-            else:
-                out.pop(str(row["item_id"]), None)
+                taken_at = datetime.fromisoformat(row["timestamp"])
+                out.append(BorrowRecord(record_id or f"db{row['id']}", cls, taken_at, borrower))
+                continue
+            same = [r for r in out if r.class_id == cls]
+            # Events of older versions have no record id: the unit that has been out longest came back
+            match = next((r for r in same if r.record_id == record_id), None) or next(iter(same), None)
+            if match is not None:
+                out.remove(match)
+        return out
+
+    def get_items_out(self, note_prefix: str) -> Dict[str, datetime]:
+        """item_id -> when the unit that has been out longest was taken, for every item that is out."""
+        out: Dict[str, datetime] = {}
+        for record in self.get_open_borrows(note_prefix):
+            out.setdefault(record.class_id, record.taken_at)
         return out
 
     def generate_daily_summary(
@@ -599,5 +636,6 @@ class EventLogger:
         """Close the SQLite connection cleanly."""
         with self._lock:
             if not self._closed:
+                self._flush_csv()
                 self._conn.close()
                 self._closed = True

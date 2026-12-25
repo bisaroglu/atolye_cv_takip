@@ -128,3 +128,15 @@ class ItemEvent:
     duration_sec: Optional[float] = None
     zone_bbox: Optional[Tuple[int, int, int, int]] = None
     notes: str = ""
+    borrower: str = ""  # person or bench that has (or had) the item
+    record_id: str = ""  # ties a GERI_KONDU event to the ALINDI event of the same unit
+
+
+@dataclass(frozen=True)
+class BorrowRecord:
+    """One unit of a tool that is currently out. A tool with several units can have several records."""
+
+    record_id: str
+    class_id: str
+    taken_at: datetime
+    borrower: str = ""
