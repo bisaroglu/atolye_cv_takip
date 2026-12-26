@@ -33,6 +33,7 @@ from src.handheld import (
     HAND_SCAN_CONF,
     MANUAL_NOTE,
     PHOTO_NOTE,
+    QUESTIONS,
     HandheldSession,
     HandPhase,
     HandView,
@@ -69,6 +70,7 @@ from src.palette import (
     TEXT,
     WARN,
     format_duration,
+    shorten,
 )
 from src.paths import (
     CUSTOM_REFERENCE,
@@ -86,12 +88,11 @@ from src.paths import (
 from src.photo_panel import PhotoCheck, PhotoPanel
 from src.settings_dialog import open_settings
 from src.sound import UNSURE, SoundPlayer
-from src.stock_panel import DirectionBar, PersonBar, open_stock_dialog, shorten, unit_text
+from src.stock_panel import DirectionBar, PersonBar, open_stock_dialog, unit_text
 from src.tool_catalog import CLASS_NAMES, display_name
 from src.tracker import InventoryTracker
 from src.visualizer import FrameVisualizer
 
-ASKING = (HandPhase.UNSURE, HandPhase.DIRECTION)  # the app waits for a click
 HAND_CARD_HEIGHT = 148
 STALL_SEC = 3.0  # live source is reported as disconnected after this long without a frame
 NO_SIGNAL_SEC = 6.0  # no first frame for this long: tell the user what to check
@@ -119,6 +120,10 @@ def _source_display(source: Union[str, int]) -> str:
         s = f"{scheme}://{host.rpartition('@')[2]}{slash}{path}"
         return s if len(s) <= 46 else s[:43] + "..."
     return Path(s).name
+
+
+def _open_questions(views: Sequence[HandView]) -> set:
+    return {v.track_id for v in views if v.phase in QUESTIONS}
 
 
 def _count_out(statuses: Dict[str, TrackedItemStatus]) -> int:
@@ -231,7 +236,9 @@ class AtolyeTakipApp:
         self._stock = load_stock(self.config.stock)
         self._direction = TransactionMode.AUTO
         self._board_units: Dict[str, BorrowRecord] = {}  # board modes: who took the missing tools
-        self._hand_view: Optional[HandView] = None
+        self._hand_view: Optional[HandView] = None  # the tool that needs attention most
+        self._hand_views: List[HandView] = []  # every tool in view
+        self._selected = 0  # the one the user clicked instead
         self.feedback = FeedbackStore(self.config.feedback_dir)
         self._recorder = ShowingRecorder()
         self._saved: Tuple[Optional[ItemEvent], List[Path]] = (None, [])  # pictures of the last correction
@@ -393,7 +400,8 @@ class AtolyeTakipApp:
         center.bind("<Configure>", self._fit_video_height)
 
         self.hand_card = HandCard(
-            center, self._hand_choose, self._hand_undo, self._hand_correct, self._hand_pick, self._hand_answer
+            center, self._hand_choose, self._hand_undo, self._hand_correct, self._hand_pick, self._hand_answer,
+            self._select_tool,
         )
 
         self.photo_panel = PhotoPanel(
@@ -547,6 +555,7 @@ class AtolyeTakipApp:
         self.zones, self.ref_bgr, self.tracker, self.detector = [], None, None, None
         self._hand_last = None
         self._hand = self._new_session(self.logger.get_open_borrows(HAND_NOTE))
+        self._hand_view, self._hand_views = None, []
         with self._lock:
             self._latest_statuses = self._hand_statuses()
             self._latest_detections = {}
@@ -833,8 +842,8 @@ class AtolyeTakipApp:
                 newest["frame"] = (frame, t, now)
                 fresh.set()
                 with self._lock:
-                    view = self._hand_view
-                rendered = self.visualizer.render_hand(frame, view, mirror)
+                    views = self._hand_views
+                rendered = self.visualizer.render_hand(frame, views, mirror)
                 with self._lock:
                     self._latest_raw_bgr, self._latest_frame_bgr = frame, rendered
                     self._frame_seq += 1
@@ -863,12 +872,12 @@ class AtolyeTakipApp:
                 with self._lock:
                     if self._hand is None:
                         return
-                    asked = self._hand.view.phase in ASKING
+                    asked = _open_questions(self._hand.views)
                     events = self._hand.update(found, t, now)
-                    if self._hand.view.phase in ASKING and not asked:
+                    if _open_questions(self._hand.views) - asked:
                         self.sound.play(UNSURE)
                     self._recorder.watch(frame, self._hand, found, detector.last_boxes, events, t)
-                    self._hand_view = self._hand.view
+                    self._take_hand_views()
                     self._hand_clock = (t, time.perf_counter())
                     self._record_hand_events(events)
             except Exception as exc:
@@ -910,20 +919,32 @@ class AtolyeTakipApp:
         t, wall = self._hand_clock
         return t + (time.perf_counter() - wall)
 
-    def _hand_choose(self, class_id: str) -> None:
+    def _take_hand_views(self) -> None:
+        """Copy what the session wants to show. The caller holds the lock."""
+        if self._hand is not None:
+            self._hand_view, self._hand_views = self._hand.view, self._hand.views
+
+    def _select_tool(self, track_id: int) -> None:
+        """Show another tool on the card; a second click goes back to the one that needs attention most."""
+        self._selected = 0 if track_id == self._selected else track_id
+
+    def _hand_choose(self, class_id: str, track_id: Optional[int] = None) -> None:
         """The answer to "Emin değilim"."""
         with self._lock:
-            views = self._recorder.of_question()
-        self._correct_to(class_id, "emin değildi", views)
+            views = self._recorder.of_question(track_id)
+        self._correct_to(class_id, "emin değildi", views, track_id=track_id)
 
-    def _correct_to(self, class_id: str, reason: str, views: List[CloseUp], logged_as: Optional[str] = None) -> None:
+    def _correct_to(
+        self, class_id: str, reason: str, views: List[CloseUp], logged_as: Optional[str] = None,
+        track_id: Optional[int] = None,
+    ) -> None:
         """The user says which tool it is: log it and keep the pictures for training."""
         try:
             with self._lock:
                 if self._hand is None:
                     return
-                event = self._hand.choose(class_id, self._hand_now(), datetime.now().replace(microsecond=0))
-                self._hand_view = self._hand.view
+                event = self._hand.choose(class_id, self._hand_now(), datetime.now().replace(microsecond=0), track_id)
+                self._take_hand_views()
                 self._record_hand_events([event] if event else [])
         except Exception as exc:
             messagebox.showerror("Kaydedilemedi", str(exc), parent=self.root)
@@ -941,14 +962,14 @@ class AtolyeTakipApp:
             return []
         return self.feedback.save(class_id, views, reason, logged_as)
 
-    def _hand_answer(self, kind: Optional[EventType]) -> None:
+    def _hand_answer(self, kind: Optional[EventType], track_id: Optional[int] = None) -> None:
         """The user says whether the tool on the card goes out or comes back; None logs nothing."""
         try:
             with self._lock:
                 if self._hand is None:
                     return
-                event = self._hand.answer(kind, datetime.now().replace(microsecond=0))
-                self._hand_view = self._hand.view
+                event = self._hand.answer(kind, datetime.now().replace(microsecond=0), track_id)
+                self._take_hand_views()
                 self._record_hand_events([event] if event else [])
         except Exception as exc:
             messagebox.showerror("Kaydedilemedi", str(exc), parent=self.root)
@@ -1020,8 +1041,8 @@ class AtolyeTakipApp:
             lambda unit: self._hand_record(class_id, EventType.RETURNED, record_id=unit.record_id) is not None,
         )
 
-    def _hand_undo(self) -> bool:
-        return self._undo_event(self._hand_last)
+    def _hand_undo(self, event: Optional[ItemEvent] = None) -> bool:
+        return self._undo_event(event or self._hand_last)
 
     def _undo_event(self, event: Optional[ItemEvent]) -> bool:
         with self._lock:
@@ -1032,6 +1053,7 @@ class AtolyeTakipApp:
                 self._hand_last = None
             self._recent_events = [e for e in self._recent_events if e is not event]
             self._latest_statuses = self._hand_statuses()
+            self._take_hand_views()
         if self._saved[0] is event:  # the user named the tool and takes that back: do not learn it
             self.feedback.discard(self._saved[1])
             self._saved = (None, [])
@@ -1041,34 +1063,41 @@ class AtolyeTakipApp:
             messagebox.showerror("Kayıt silinemedi", str(exc), parent=self.root)
         return True
 
-    def _hand_correct(self) -> None:
+    def _hand_correct(self, track_id: Optional[int] = None, event: Optional[ItemEvent] = None) -> None:
         with self._lock:
-            view, wrong = self._hand_view, self._hand_last
-            views, shown = self._recorder.of_question(), self._recorder.of_event(wrong)
+            asked = track_id or (self._hand_view.track_id if self._hand_view and event is None else 0)
+            view = next((v for v in self._hand_views if asked and v.track_id == asked), None)
+            wrong = event or self._hand_last
+            views, shown = self._recorder.of_question(track_id), self._recorder.of_event(wrong)
         if view is not None and view.phase == HandPhase.DIRECTION:  # nothing is logged yet
             pick_tool(self.root, "Doğru aleti seçin", "Seçtiğiniz alet kaydedilir.",
-                      lambda class_id: self._correct_to(class_id, "yanlış alet", views, view.class_id))
+                      lambda class_id: self._correct_to(class_id, "yanlış alet", views, view.class_id, view.track_id))
             return
 
         def replace(class_id: str) -> None:
-            if wrong is not None and self._hand_last is wrong and class_id != wrong.item_id:
-                self._hand_undo()
-                self._correct_to(class_id, "yanlış alet", shown, wrong.item_id)
+            if any(e is wrong for e in self._recent_events) and class_id != wrong.item_id:
+                with self._lock:
+                    tool = self._hand.track_of(wrong) if self._hand is not None else None
+                self._undo_event(wrong)
+                self._correct_to(class_id, "yanlış alet", shown, wrong.item_id, tool or 0)
 
         if wrong is not None:
             pick_tool(self.root, "Doğru aleti seçin", f"'{wrong.item_name}' kaydı silinir.", replace)
 
-    def _hand_pick(self) -> None:
-        with self._lock:
-            views = self._recorder.in_view()  # now, not after the list has been searched
+    def _hand_pick(self, track_id: Optional[int] = None) -> None:
+        with self._lock:  # now, not after the list has been searched
+            views = self._recorder.of_question(track_id) if track_id else self._recorder.in_view()
+            view = self._hand_view
+            if not track_id and view is not None and view.phase in (HandPhase.LOOKING, HandPhase.UNSURE):
+                track_id = view.track_id
         pick_tool(self.root, "Elinizdeki alet hangisi?", "Seçtiğiniz alet kaydedilir.",
-                  lambda class_id: self._correct_to(class_id, "elle kaydedildi", views))
+                  lambda class_id: self._correct_to(class_id, "elle kaydedildi", views, track_id=track_id or 0))
 
     def _relearn_background(self) -> None:
         with self._lock:
             self._hand = self._new_session(self._hand.borrowed if self._hand is not None else [])
             self._recorder = ShowingRecorder()
-            self._hand_view = None
+            self._hand_view, self._hand_views = None, []
 
     def _try_photo(self) -> None:
         """Recognise tools on a photo; the user decides below it what is logged."""
@@ -1088,7 +1117,7 @@ class AtolyeTakipApp:
             messagebox.showerror("Fotoğraf açılamadı", path, parent=self.root)
             return
         photo = PhotoCheck(Path(path).name, image, [])
-        self._still, self._hand_view = photo, None
+        self._still, self._hand_view, self._hand_views = photo, None, []
         self._set_note(f"{photo.name} inceleniyor…", WARN)
         self._draw_photo()
 
@@ -1201,7 +1230,7 @@ class AtolyeTakipApp:
             self._stream_finished = False
             last_wall = self._last_frame_wall
             measured = self._measured_at is not None
-            hand_view, hand_last = self._hand_view, self._hand_last
+            hand_view, hand_views, hand_last = self._hand_view, self._hand_views, self._hand_last
             still_done, self._still_done = self._still_done, None
 
         if still_done is not None:
@@ -1240,10 +1269,17 @@ class AtolyeTakipApp:
 
         if self._hand_mode:
             units = ""
-            if hand_last is not None and hand_last.item_id in statuses:
-                st = statuses[hand_last.item_id]
+            chosen = next((v for v in hand_views if self._selected and v.track_id == self._selected), None)
+            if chosen is None:
+                self._selected = 0
+            hand_view = chosen or hand_view
+            entry = self.hand_card.event_shown(hand_view, hand_last, self._running)
+            if entry is not None and entry.item_id in statuses:
+                st = statuses[entry.item_id]
                 units = f"{len(st.units_out)} / {st.stock_count} dışarıda" if st.stock_count > 1 else ""
-            self.hand_card.show(hand_view, hand_last, self._running, self._running and self._hand_loading, units)
+            self.hand_card.show(
+                hand_view, hand_last, self._running, self._running and self._hand_loading, units, hand_views
+            )
         if self._still is not None and self.photo_panel.winfo_manager():
             self.photo_panel.refresh(self._still, statuses)
         if self._bridge is not None:

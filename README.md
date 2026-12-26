@@ -10,7 +10,7 @@ Bu çalışma, **Ar-Ge dersi prototipi** kapsamında **TÜBİTAK MTA atölyesind
 
 Uygulamanın iki kullanım şekli vardır:
 
-1. **Elimdeki alet (varsayılan):** Kameranın karşısına geçip bir aleti gösterirsiniz. Uygulama aleti tanır ve **"Alındı"** kaydı düşer. Aynı alet tekrar gösterildiğinde **"Geri kondu"** kaydı düşer ve ne kadar dışarıda kaldığı yazılır. Pano, bölge ya da referans fotoğrafı gerekmez. Model, veri setindeki **46 çeşit malzemenin hepsini** tanımak için eğitilmiştir.
+1. **Elimdeki alet (varsayılan):** Kameranın karşısına geçip bir ya da **aynı anda birkaç aleti** gösterirsiniz veya kameranın önüne koyarsınız. Uygulama her aleti ayrı ayrı çerçeveler, tanır ve **"Alındı"** kaydı düşer. Aynı alet tekrar gösterildiğinde **"Geri kondu"** kaydı düşer ve ne kadar dışarıda kaldığı yazılır. Pano, bölge ya da referans fotoğrafı gerekmez. Model, veri setindeki **46 çeşit malzemenin hepsini** tanımak için eğitilmiştir.
 2. **Pano takibi:** Sabit bir kamera alet panosuna bakar, panodaki bölgelerden eksilen ve geri gelen aletler izlenir.
 
 ![Elimdeki alet ekranı](assets/ui_hand.png)
@@ -21,8 +21,16 @@ Uygulamanın iki kullanım şekli vardır:
 - Tek kareye güvenmez: alet yaklaşık 1 saniye boyunca aynı ad ile ve yeterli güvenle görülürse kayıt düşer.
 - İki alet arasında kalırsa tahmin yürütmez. "Emin değilim" der ve doğru aleti size sorar.
 - İzleme başlarken görüntüde duran aletler arka plan sayılır, kendiliğinden kaydedilmez.
-- Aynı alet yeniden kaydedilmeden önce en az 5 saniye kadrajdan çıkmış olmalıdır. Böylece bir gösterim iki kez yazılmaz.
+- Aynı alet yeniden kaydedilmeden önce en az 5 saniye kadrajdan çıkmış olmalıdır. Böylece bir gösterim iki kez yazılmaz. Aleti masaya bırakıp yeniden almak kadrajdan çıkmak sayılmaz.
 - Yanlış kayıt **Kaydı sil** ya da **Yanlış alet** ile düzeltilir. Tanınmayan alet **Elle kaydet** ile seçilir.
+
+### Ekranda birden fazla alet varken
+
+- Her aletin kendi çerçevesi, kendi oylaması ve kendi kaydı vardır. Biri çıkıp dönerken diğerleri etkilenmez.
+- Kart, en çok ilgi bekleyen aleti gösterir. Altındaki sırada görünen bütün aletler durumlarıyla listelenir. Birine tıklayınca kart ona geçer, **Kaydı sil** ve **Yanlış alet** o alete uygulanır.
+- Stoku bir olan alet ekranda iki yerde görünüyorsa ikincisi kaydedilmez, "Makas zaten ekranda. Bu hangisi?" diye sorulur. Stokta birden çok varsa birlikte gösterilen adetler aynı yönde yazılır.
+- İki alet üst üste duruyorsa zayıf görünen kendiliğinden yazılmaz, çünkü çoğu zaman öbür aletin parçasıdır. Uygulama sorar.
+- İzleme başlarken duran aletler ince gri çerçeveyle ve adıyla gösterilir, ama kaydedilmez.
 
 ### Atölyede kullanım
 
@@ -158,33 +166,33 @@ Model kendi gördüğü fotoğraflarla ölçülürse sonuç yanıltıcı dereced
 
 | Sınav | Sonuç |
 | :--- | :--- |
-| Aleti eline alma (104 gösterim, 35 alet) | **84 doğru kayıt (%81)**, 1 yanlış kayıt, 12 kez "Emin değilim" sorusu (10'unda doğru alet seçenekler arasında), 7 kez aleti görmedi |
-| Eli boş gösterme (56 gösterim) | 55'inde kayıt düşmedi, 1 yanlış kayıt |
-| Dağınık tezgah fotoğrafları (25 fotoğraf, 90 alet) | Aletlerin %71'i bulundu, bulunanların %95'i doğru adlandırıldı |
+| Aleti eline alma (104 gösterim, 35 alet) | **86 doğru kayıt (%83)**, 1 yanlış kayıt, 11 kez "Emin değilim" sorusu (9'unda doğru alet seçenekler arasında), 6 kez kayıt da soru da yok |
+| Aynı anda 2-5 alet (52 sahne, 155 alet) | **113 doğru kayıt (%73)**, 3 yanlış kayıt, 14 alette soru, 28 alet kaydedilmedi. Tek alete bakan önceki sürüm aynı sahnelerde 90 aleti (%58) kaydediyordu |
+| Eli boş gösterme (56 gösterim) | Hiç kayıt düşmedi, 5 kez gereksiz soru |
+| Dağınık tezgah fotoğrafları (25 fotoğraf, 90 alet) | Aletlerin %69'u bulundu, bulunanların %98'i doğru adlandırıldı |
 
-"Alet değil" eşiği eklendikten sonra aynı gösterimler yeniden oynatıldı: doğru ve yanlış kayıt sayısı aynı kaldı, eli boş 52 gösterimde gereksiz soru 4'ten 1'e indi.
-
-Kayıt düştüğünde 86 kaydın 84'ü doğruydu (%98). Uygulama emin olamadığında yanlış yazmak yerine sorar.
+Tek alette kayıt düştüğünde 87 kaydın 86'sı doğruydu (%99). Uygulama emin olamadığında yanlış yazmak yerine sorar.
 
 **Sınırlar:**
 
 - Veri setinde elde tutulan alet fotoğrafı yoktur. "Eline alma" sahneleri, ayrılan fotoğraflardan kesilen aletlerin başka el ve oda fotoğraflarına yerleştirilmesiyle üretildi. Gerçek kameradaki sonuç farklı olabilir.
 - Şu 11 alet yalnızca tek bir fotoğraftan temiz kesilebildi, bu yüzden "eline alma" sınavına giremediler: Düz Burun Pense, Makas, Maket Bıçağı, Çekiç, Bosch Sıcak Hava Tabancası, DeWalt Zımpara, Bosch Takım Kutusu, Baret, Lehim Pompası, Kesim Matı, Hassas Tornavida Seti. Modelde yer alırlar ama başarıları bilinmiyor.
+- Çoklu sahnelerdeki 3 yanlış kaydın hepsi Yan Keski'nin Düz Burun Pense sanılmasıdır. Kaydedilmeyen ve sorulmayan 28 aletin 14'ü görüntüde hiç bulunamadı, 14'ü bulundu ama adı kesinleşmedi (6'sı Hantek Osiloskop). Böyle bir alet tek başına gösterilebilir ya da **Elle kaydet** ile yazılabilir.
 - En çok karışanlar: Yan Keski (Düz Burun Pense ve Kargaburun ile), Hantek Osiloskop (güç kaynağı ile) ve Lehim Dumanı Emici (Parça Kutusu ile).
 
-Depodaki model, aynı yöntemle bu sefer 91 fotoğrafın **tamamıyla** eğitildi. Bu fotoğraflardaki 315 aletin %95'ini buluyor ve bulduklarının %99'unu doğru adlandırıyor, 46 çeşidin hiçbiri dışarıda kalmıyor. Her çeşit birer kez "eline alma" sahnesinde gösterildiğinde 46 aletin 43'ü doğru kaydedildi, Düz Burun Pense için soru sordu, Yan Keski ve Kargaburun görülmedi, yanlış kayıt olmadı. Model bu fotoğrafları gördüğü için bu sayılar başarı ölçüsü değil, veri setinin tamamının öğrenildiğinin kontrolüdür. Yeni fotoğraf veya kısa video eklendikçe başarı artar, en değerlisi aletin elde tutulduğu 5-10 saniyelik çekimlerdir. Ayrıntılar: [docs/VERI_SETI_VE_YOLO_EGITIMI.md](docs/VERI_SETI_VE_YOLO_EGITIMI.md).
+Depodaki model, aynı yöntemle bu sefer 91 fotoğrafın **tamamıyla** eğitildi. Bu fotoğraflardaki 315 aletin %96'sını buluyor ve bulduklarının %99'unu doğru adlandırıyor, 46 çeşidin hiçbiri dışarıda kalmıyor. Her çeşit birer kez "eline alma" sahnesinde gösterildiğinde 46 aletin 43'ü doğru kaydedildi, Düz Burun Pense için soru sordu, Yan Keski ve Kargaburun görülmedi, yanlış kayıt olmadı. Model bu fotoğrafları gördüğü için bu sayılar başarı ölçüsü değil, veri setinin tamamının öğrenildiğinin kontrolüdür. Yeni fotoğraf veya kısa video eklendikçe başarı artar, en değerlisi aletin elde tutulduğu 5-10 saniyelik çekimlerdir. Ayrıntılar: [docs/VERI_SETI_VE_YOLO_EGITIMI.md](docs/VERI_SETI_VE_YOLO_EGITIMI.md).
 
 ### Hız (ekran kartı olmadan)
 
-4 çekirdekli bir bulut işlemcisinde `scripts/evaluate_recognition.py --video` ile ölçülen ortanca süreler. Sabit kamera, tezgahta 10 alet adayı:
+4 çekirdekli bir bulut işlemcisinde `scripts/evaluate_recognition.py --video` ile ölçülen ortanca süreler. Sabit kamera, tezgahta 12 alet adayı:
 
 | | Kare başına süre | Saniyede kare |
 | :--- | ---: | ---: |
-| PyTorch, her kutu her karede sınıflandırılırsa | 217 ms | 4,5 |
-| PyTorch, değişmeyen yerler hatırlanınca (kurulumdan çıktığı hâl) | 126 ms | 7,8 |
-| ONNX Runtime ile birlikte (isteğe bağlı) | **69 ms** | **14,1** |
+| PyTorch, her kutu her karede sınıflandırılırsa | 151 ms | 6,5 |
+| PyTorch, değişmeyen yerler hatırlanınca (kurulumdan çıktığı hâl) | 88 ms | 11,4 |
+| ONNX Runtime ile birlikte (isteğe bağlı) | **55 ms** | **18,0** |
 
-Arka planda duran ve görünümü değişmeyen kutular önceki cevabını korur, böylece kare başına 10,2 yerine 2,8 yakın plan sınıflandırılır. Tanıma sonuçları aynıdır.
+Arka planda duran ve görünümü değişmeyen kutular önceki cevabını korur, böylece kare başına 12 yerine 2 yakın plan sınıflandırılır. Tanıma sonuçları aynıdır.
 
 ---
 

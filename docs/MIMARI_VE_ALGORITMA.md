@@ -132,11 +132,16 @@ stateDiagram-v2
 
 Bu modda pano, bölge ve hizalama yoktur. `YOLODetector.scan()` her karede önce aletin yerini bulur (`mta_best.pt`, tek sınıf), sonra o bölgeyi tam çözünürlükten kesip hangi alet olduğunu olasılıklarıyla listeler (`mta_classifier.pt`, 46 alet + "alet değil"). "Alet değil" sütunu sırasıyla değil **adıyla** bulunur ve maskelenir. Bir kutu, `p(alet değil) ≥ none_veto_thresh` (0.50) ise ya da en güçlü alet "alet değil"den `min_margin_over_none` kadar önde değilse aday olmaz. Kararı `HandheldSession` verir:
 
-1. **Arka plan:** İlk 1.5 saniyede görünen aletler ve bir yerde 8 saniye kıpırdamadan duran aletler arka plandır, kayıt üretmez. Kamera kayarsa yerinde duran aletler yeni konumlarıyla yeniden öğrenilir.
+Ekrandaki her alet ayrı izlenir (`_Track`). Her karede algılanan nesneler önce konum, sonra ad benzerliğiyle izlere dağıtılır, eşi olmayan nesne yeni iz açar. Aşağıdaki kurallar her iz için ayrı işler:
+
+1. **Arka plan:** İlk 1.5 saniyede görünen aletler ve bir yerde 8 saniye kıpırdamadan duran aletler arka plandır, kayıt üretmez. Kaydedildikten sonra bırakılan alet durumunu korur, yerinden alınması yeni gösterim sayılmaz. Kamera kayarsa yerinde duran aletler yeni konumlarıyla yeniden öğrenilir.
 2. **Kanıt toplama:** Son 1.5 saniyedeki algılamalar sınıf bazında güven puanlarıyla toplanır. Kayıt için süre ≥ 1 sn, ortalama güven ≥ 0.55, kazanan sınıfın payı ≥ %80 ve karelerin en az %60'ında görülme şartı aranır.
 3. **Emin değilse sorma:** 2.5 saniyede bu şartlar sağlanmazsa en güçlü adaylar kullanıcıya sorulur, kendiliğinden kayıt düşülmez.
 4. **Kayıt:** Dışarıdaki her adet bir `BorrowRecord`'dur (`record_id`, `class_id`, `taken_at`, `borrower`). İşlem yönü Otomatik iken hiç adet dışarıda değilse `ALINDI`, bütün adetler dışarıdaysa `GERI_KONDU` yazılır. Bir kısmı dışarıdaysa yön kullanıcıya sorulur, çünkü ikinci kişi aynı tip aleti alıyor olabilir. Alış ve İade seçiliyken hep o yönde yazılır. İadede önce aynı kişinin, yoksa en uzun süredir dışarıda olan adedin kaydı kapanır. Dışarıdaki aletler SQLite kaydından okunur, bu yüzden uygulama kapanıp açılınca da hatırlanır.
 5. **Tekrar koruması:** Aynı alet 5 saniyeden kısa süre kaybolup dönerse aynı gösterim sayılır.
+6. **İzler arası kurallar:** Stoku bir olan alet iki izde birden kaydedilmez, ikincisi sorulur. Birden çok adet birlikte gösterilirse hepsi ilk adedin yönünde yazılır. İç içe duran iki nesneden kanıtı zayıf olan kendiliğinden kaydedilmez, kesinleşse bile sorulur. Bir alet kaybolduğu anda beliren yeni nesne yanlış okuma olabileceği için iki kat kanıt ister.
+
+`session.views` görünen her aletin durumunu, `session.view` kartta gösterilecek olanı verir (önce ekrandaki açık soru, sonra en son kaydedilen). Kullanıcı düzeltmeleri iz numarasıyla (`track_id`) doğru alete gider.
 
 Eşikler `HandSettings` içindedir. Görüntü kamera hızında akar, tanıma ayrı bir iş parçacığında en yeni kare üzerinde çalışır.
 

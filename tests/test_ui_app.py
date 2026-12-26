@@ -16,7 +16,7 @@ import numpy as np
 
 from src.config import AppConfig, load_config
 from src.models import EventType, ItemEvent, ItemState, TrackedItemStatus
-from src.paths import write_image
+from src.paths import read_image, write_image
 from src.tool_catalog import display_name
 
 DRIVER = "izeltas_tornavida"
@@ -267,6 +267,69 @@ class FeedbackWindowTests(WindowTestCase):
         self.pick(display_name("ege"))
         self.assertEqual([e.item_id for e in self.app._recent_events], ["ege", "baret"])
         self.assertEqual(self.app.feedback.count(), {})
+
+
+class ManyToolsWindowTests(WindowTestCase):
+    """Two tools in view: the card is about one of them, the row below it lists both."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        app = self.app
+        app._running = True  # the card shows the live view only while monitoring
+        self.addCleanup(setattr, app, "_running", False)
+        self.t = 0.0
+        self.run_scene(2, ())
+        self.run_scene(4, (("makas", 0, 40), ("cekic", 330, 160)))
+        self.pump()
+
+    def run_scene(self, seconds: float, tools: tuple) -> None:
+        app = self.app
+        for i in range(int(seconds * 8)):
+            self.t += 0.125
+            frame, found = np.zeros((360, 640, 3), np.uint8), []
+            for name, left, shade in tools:
+                x, y = left + 9 * (i % 7), 60 + 7 * (i % 5)
+                frame[y:y + 200, x:x + 200] = shade
+                found.append({"class_name": name, "conf": 0.8, "bbox": (x, y, 200, 200)})
+            with app._lock:
+                events = app._hand.update(found, self.t, datetime.now())
+                app._recorder.watch(frame, app._hand, found, [(d["bbox"], 0.9) for d in found], events, self.t)
+                app._take_hand_views()
+                app._record_hand_events(events)
+
+    def click(self, name: str) -> None:
+        """Click the small entry of a tool below the card."""
+        label = next(w for w in self.widgets(self.app.hand_card.chips)
+                     if type(w).__name__ == "CTkLabel" and w.cget("text") == name)
+        label._label.event_generate("<Button-1>")
+        self.pump()
+
+    def test_both_are_logged_and_listed(self) -> None:
+        self.assertEqual(sorted(e.item_id for e in self.app._recent_events), ["cekic", "makas"])
+        texts = self.texts(self.app.hand_card.chips)
+        self.assertEqual([t for t in texts if t], [display_name("makas"), "Alındı", display_name("cekic"), "Alındı"])
+        self.run_scene(3, (("makas", 0, 40),))
+        self.pump()
+        self.assertEqual(self.texts(self.app.hand_card.chips), [])  # one tool needs no list
+
+    def test_the_chosen_one_is_corrected_and_the_other_stays(self) -> None:
+        for name in ("makas", "cekic"):
+            self.click(display_name(name))
+            self.assertEqual(self.app.hand_card.title.cget("text"), display_name(name))
+        self.click(display_name("makas"))
+        self.button("Yanlış alet", self.app.hand_card).invoke()
+        self.button("Baret", self.dialog()).invoke()
+        self.pump()
+        self.assertEqual(sorted(e.item_id for e in self.app._recent_events), ["baret", "cekic"])
+        saved = [read_image(p)[160, 160, 0] for p in (Path(self.tmp.name) / "feedback" / "baret").glob("*.jpg")]
+        self.assertTrue(saved and max(saved) < 60, saved)  # pictures of the dark tool, not of the light one
+
+    def test_the_chosen_one_is_deleted(self) -> None:
+        self.click(display_name("cekic"))
+        self.button("Kaydı sil", self.app.hand_card).invoke()
+        self.pump()
+        self.assertEqual([e.item_id for e in self.app._recent_events], ["makas"])
+        self.assertIn("Kayıt yok", self.texts(self.app.hand_card.chips))
 
 
 class SoundAndBoardWindowTests(WindowTestCase):

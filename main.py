@@ -320,7 +320,7 @@ def _run_hand_pipeline(
     writer: Optional[cv2.VideoWriter] = None
     events: List[ItemEvent] = []
     preview: Optional[np.ndarray] = None
-    frames, t0, asked = 0, time.perf_counter(), False
+    frames, t0, asked = 0, time.perf_counter(), set()
     try:
         stream.start()
         while max_frames is None or frames < max_frames:
@@ -335,11 +335,12 @@ def _run_hand_pipeline(
                 logger.log_events([event])
                 events.append(event)
                 print(f"  {event.timestamp:%H:%M:%S}  {EVENT_STYLE[event.event_type][1]:<11} {event.item_name}")
-            if session.view.phase == HandPhase.DIRECTION and not asked:
-                name = display_name(session.view.class_id or "")
-                print(f"  {now:%H:%M:%S}  Kaydedilmedi {name}: {session.view.message} --direction take veya return kullanın.")
-            asked = session.view.phase == HandPhase.DIRECTION
-            rendered = visualizer.render_hand(frame, session.view)
+            for view in session.views:
+                if view.phase == HandPhase.DIRECTION and view.track_id not in asked:
+                    asked.add(view.track_id)
+                    name = display_name(view.class_id or "")
+                    print(f"  {now:%H:%M:%S}  Kaydedilmedi {name}: {view.message} --direction take veya return kullanın.")
+            rendered = visualizer.render_hand(frame, session.views)
             if preview is None or session.view.event is not None:
                 preview = rendered
             if output_video is not None:

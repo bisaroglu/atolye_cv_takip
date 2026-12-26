@@ -33,6 +33,9 @@ CLASSIFIER_FILE = "mta_classifier.pt"  # next to the detector weights
 # throws out what is not a tool, but it can never bring back a tool that was not found.
 FINDER_CONF = 0.1
 MAX_TOOLS = 12  # boxes per frame that get classified
+# Longer side of the picture the first stage looks at. It was trained with 512, which is enough for one
+# tool in the hand. With several in view each one is smaller, and 640 finds more of them.
+FINDER_SIZE = 640
 
 
 def _compute_iou_and_containment(
@@ -149,6 +152,8 @@ class YOLODetector(BaseDetector):
             self._classifier = ToolClassifier(self.weights_path.with_name(CLASSIFIER_FILE), self.runtime)
             known = [self._classifier.class_names[i] for i in self._classifier.tool_columns]
             self._class_names = dict(enumerate(known))
+            if isinstance(self._model, OnnxFinder):
+                self._model.image_size = FINDER_SIZE
 
     def set_reference(self, ref_bgr: np.ndarray, zones: List[ZoneSpec]) -> None:
         """Update active zones (YOLO does not require a pixel reference template)."""
@@ -162,7 +167,8 @@ class YOLODetector(BaseDetector):
         """First stage: (corners x1 y1 x2 y2, confidence, class id) per box."""
         if isinstance(self._model, OnnxFinder):
             return self._model.find(frame_bgr, conf, max_det)
-        preds = self._model.predict(frame_bgr, conf=conf, iou=NMS_IOU, max_det=max_det, verbose=False)
+        size = {"imgsz": FINDER_SIZE} if self._classifier else {}  # other models keep the size they were trained with
+        preds = self._model.predict(frame_bgr, conf=conf, iou=NMS_IOU, max_det=max_det, verbose=False, **size)
         boxes = getattr(preds[0], "boxes", None) if preds else None
         if boxes is None or len(boxes) == 0:
             return np.zeros((0, 4), np.float32), np.zeros(0, np.float32), np.zeros(0, np.float32)

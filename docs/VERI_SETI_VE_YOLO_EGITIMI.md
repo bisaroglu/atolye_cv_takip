@@ -60,7 +60,17 @@ vid_89057_f02800 vid_89057_f02870 vid_89057_f03150 vid_89058_f00048 vid_89058_f0
 vid_89059_f00072 vid_89059_f00144
 ```
 
-"Eline alma" sınavında her gösterim 9 saniyelik bir sahnedir (saniyede 6 kare, 640×360): el, ayrılan fotoğraftan kesilen aletle kadraja girer, 5 saniye kalır ve çıkar. Tanıma ve kayıt kuralları uygulamadaki kodun aynısıdır. 104 gösterimin 52'si kayıt eşiklerini (`HandSettings`) seçerken görüldü, kalan 52'si seçimden sonra üretildi: ilk yarıda 43 doğru ve 0 yanlış, ikinci yarıda 41 doğru ve 1 yanlış kayıt.
+"Eline alma" sınavında her gösterim 9 saniyelik bir sahnedir (saniyede 6 kare, 640×360): el, ayrılan fotoğraftan kesilen aletle kadraja girer, 5 saniye kalır ve çıkar. Tanıma ve kayıt kuralları uygulamadaki kodun aynısıdır. 104 gösterimin 52'si kayıt eşiklerini (`HandSettings`) seçerken görüldü, kalan 52'si seçimden sonra üretildi: ilk yarıda 44 doğru ve 0 yanlış, ikinci yarıda 42 doğru ve 1 yanlış kayıt.
+
+**Çoklu alet sınavı** 11 saniyelik 52 sahneden oluşur (640×360, saniyede 6 kare). 26 sahnede iki alet iki ayrı elde tutulur, 26 sahnede 3-5 alet arka arkaya kadraja girip hareketsiz durur. Aletler yine modelin görmediği fotoğraflardan kesildi. Ölçülen sürümler:
+
+| Sürüm | İki elde (52 alet) | Yan yana duran (103 alet) | Yanlış kayıt |
+| :--- | ---: | ---: | ---: |
+| Tek aleti izleyen önceki sürüm | 36 | 54 | 0 |
+| Her aleti ayrı izleyen sürüm, 1. aşama 512 piksel | 38 | 67 | 3 |
+| Her aleti ayrı izleyen sürüm, 1. aşama 640 piksel (kullanılan) | 38 | **75** | 3 |
+
+Birinci aşama 512 pikselle eğitildi ama uygulamada 640 pikselle çalışır (`FINDER_SIZE`), çünkü yan yana duran aletler görüntüde daha küçük kalır. Ayrılan 25 tezgah fotoğrafında iki boyut arasında anlamlı fark yoktur (90 aletin 64'ü ve 62'si bulundu, ikisinde de 61'i doğru adlandırıldı).
 
 Ölçümden sonra modeller 91 fotoğrafın tamamıyla eğitilmeye devam etti. Depodaki dosyalar bu son hâlidir:
 

@@ -13,7 +13,19 @@ from PIL import Image, ImageDraw, ImageFont
 
 from src.handheld import MANUAL_NOTE, HandPhase, HandView
 from src.models import DetectionResult, EventType, ItemState, TrackedItemStatus
-from src.palette import BAD, BG, BUSY, INK, MUTED, OK, STATE_STYLE, TEXT, WARN, format_duration, hex_to_rgb
+from src.palette import (
+    BAD,
+    BG,
+    BUSY,
+    INK,
+    MUTED,
+    OK,
+    STATE_STYLE,
+    TEXT,
+    WARN,
+    format_duration,
+    hex_to_rgb,
+)
 from src.tool_catalog import display_name
 
 Box = Tuple[int, int, int, int]
@@ -47,6 +59,17 @@ def load_turkish_font(size: int = 16, bold: bool = False) -> ImageFont.ImageFont
             except OSError:
                 continue
     return ImageFont.load_default()
+
+
+def hand_color(view: HandView) -> str:
+    """Colour of one tool in the "Elimdeki alet" mode, the same on the video and beside it."""
+    if view.phase == HandPhase.RESTING:
+        return MUTED
+    if view.phase != HandPhase.LOGGED:
+        return BUSY
+    if view.event is None:
+        return MUTED
+    return OK if view.event.event_type == EventType.RETURNED else WARN
 
 
 class FrameVisualizer:
@@ -138,32 +161,34 @@ class FrameVisualizer:
         composited = Image.alpha_composite(base_img, overlay).convert("RGB")
         return cv2.cvtColor(np.asarray(composited), cv2.COLOR_RGB2BGR)
 
-    def render_hand(self, frame_bgr: np.ndarray, view: Optional[HandView], mirror: bool = False) -> np.ndarray:
-        """Outline the tool held up to the camera. mirror=True flips the picture, not the text."""
+    def render_hand(self, frame_bgr: np.ndarray, views: Sequence[HandView], mirror: bool = False) -> np.ndarray:
+        """Outline and name every tool in view. mirror=True flips the picture, not the text."""
         h, w = frame_bgr.shape[:2]
         frame = cv2.flip(frame_bgr, 1) if mirror else frame_bgr
-        if view is None or view.bbox is None:
+        placed = []
+        for view in sorted(views, key=lambda v: v.phase != HandPhase.RESTING):  # calm ones go below
+            if view.bbox is not None:
+                x, y, bw, bh = view.bbox
+                placed.append((view, self._clip_box((w - x - bw if mirror else x, y, bw, bh), w, h, 0)))
+        if not placed:
             return frame
         ts = self._text_size(w)
-        color = BUSY
-        if view.phase == HandPhase.LOGGED:
-            returned = view.event is not None and view.event.event_type == EventType.RETURNED
-            color = OK if returned else WARN
-        x, y, bw, bh = view.bbox
-        box = self._clip_box((w - x - bw if mirror else x, y, bw, bh), w, h, 0)
-
         overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
-        self._draw_zone(draw, box, hex_to_rgb(color), ts, fill_alpha=0, emphasis=True)
-        name, score = display_name(view.class_id or ""), f"%{round(view.confidence * 100)}"
-        if view.phase == HandPhase.UNSURE:
-            name, score = "Emin değilim", ""
-        elif view.event is not None and view.event.notes.startswith(MANUAL_NOTE):
-            score = ""
-        self._draw_tag(
-            draw, box, name, score, hex_to_rgb(color), ts, w, h, 0,
-            strong=view.phase == HandPhase.LOGGED,
-        )
+        for view, box in placed:
+            calm = view.phase == HandPhase.RESTING
+            self._draw_zone(draw, box, hex_to_rgb(hand_color(view)), ts, fill_alpha=0, emphasis=not calm)
+        taken: List[Box] = []
+        for view, box in reversed(placed):  # after all outlines; the tools in the hand choose their place first
+            name, score = display_name(view.class_id or ""), f"%{round(view.confidence * 100)}"
+            if view.phase == HandPhase.UNSURE:
+                name, score = "Emin değilim", ""
+            elif view.phase == HandPhase.RESTING or view.event is not None and view.event.notes.startswith(MANUAL_NOTE):
+                score = ""
+            self._draw_tag(
+                draw, box, name, score, hex_to_rgb(hand_color(view)), ts, w, h, 0,
+                strong=view.phase == HandPhase.LOGGED, taken=taken,
+            )
         base = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)).convert("RGBA")
         return cv2.cvtColor(np.asarray(Image.alpha_composite(base, overlay).convert("RGB")), cv2.COLOR_RGB2BGR)
 
@@ -211,8 +236,12 @@ class FrameVisualizer:
         top: int,
         strong: bool = False,
         below: bool = False,
+        taken: Optional[List[Box]] = None,
     ) -> None:
-        """Label next to a zone. strong=True fills the tag with the state colour."""
+        """Label next to a zone. strong=True fills the tag with the state colour.
+
+        With `taken`, the places of earlier labels, it moves to a free place and adds that to the list.
+        """
         x1, y1, _, y2 = box
         size = max(11, int(round(13 * ts)))
         f_name, f_detail = load_turkish_font(size, bold=True), load_turkish_font(size, bold=False)
@@ -225,6 +254,12 @@ class FrameVisualizer:
         ty = y2 + 5 if below else y1 - tag_h - 5
         if below and ty + tag_h > h - 2 or not below and ty < top + 4:
             ty = y1 + 5
+        if taken is not None:
+            places = [y for y in (ty, y2 + 5, y1 + 5, y2 - tag_h - 5) if top + 4 <= y <= h - 2 - tag_h] or [ty]
+            ty = next((y for y in places if not any(
+                tx < b[2] and b[0] < tx + tag_w and y < b[3] and b[1] < y + tag_h for b in taken
+            )), ty)
+            taken.append((tx, ty, tx + tag_w, ty + tag_h))
         ink = hex_to_rgb(INK)
         bg, fg, sub = ((*color, 255), ink, ink) if strong else ((*hex_to_rgb(BG), 225), hex_to_rgb(TEXT), hex_to_rgb(MUTED))
         draw.rounded_rectangle([tx, ty, tx + tag_w, ty + tag_h], radius=max(4, int(round(5 * ts))), fill=bg)

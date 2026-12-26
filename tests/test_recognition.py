@@ -74,6 +74,20 @@ class RecognitionTests(unittest.TestCase):
             [("sikma_pensesi", EventType.TAKEN), ("sikma_pensesi", EventType.RETURNED)],
         )
 
+    def test_several_tools_put_in_view_together_are_all_logged(self) -> None:
+        bench = read_image(next(IMAGES.rglob("vid_89057_f00700_*.jpg")))
+        on_it = {"bosch_sicak_hava_tabancasi", "bosch_takim_kutusu", "cetvel", "dewalt_matkap", "dewalt_zimpara",
+                 "kesim_mati", "parca_kutusu"}
+        empty = np.full_like(bench, 90)
+        session, events, t = HandheldSession(), [], 0.0
+        for showing, seconds in ((False, 2), (True, 4)):
+            for _ in range(seconds * 4):
+                t += 0.25
+                found = self.detector.scan(bench if showing else empty, conf=HAND_SCAN_CONF, alternatives=True)
+                events += session.update(found, t, datetime(2026, 1, 5) + timedelta(seconds=t))
+        self.assertEqual(sorted(e.item_id for e in events), sorted(on_it))
+        self.assertTrue(all(e.event_type == EventType.TAKEN for e in events))
+
 
 if __name__ == "__main__":
     unittest.main()

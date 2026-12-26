@@ -13,7 +13,15 @@ from typing import List, Optional
 
 import numpy as np
 
-from src.feedback import CAPTURE_SIZE, PER_CORRECTION, CloseUp, FeedbackStore, Showing, ShowingRecorder, close_up
+from src.feedback import (
+    CAPTURE_SIZE,
+    PER_CORRECTION,
+    CloseUp,
+    FeedbackStore,
+    Showing,
+    ShowingRecorder,
+    close_up,
+)
 from src.handheld import HandheldSession, HandPhase
 from src.models import ItemEvent
 from src.paths import PROJECT_ROOT, read_image
@@ -70,7 +78,7 @@ class RecorderTests(unittest.TestCase):
         self.assertEqual(self.shades(self.recorder.of_event(first)), [50])
         second = self.show("cekic", 90, 3)[0]
         self.assertEqual(self.shades(self.recorder.of_event(second)), [90])
-        self.assertEqual(self.recorder.of_event(first), [])
+        self.assertEqual(self.shades(self.recorder.of_event(first)), [50])  # can still be corrected
 
     def test_straight_from_one_tool_to_the_next(self) -> None:
         self.show("makas", 50, 3)

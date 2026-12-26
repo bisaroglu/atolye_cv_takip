@@ -65,3 +65,7 @@ def format_duration(seconds: float) -> str:
         return f"{mins} dk {rem:02d} sn"
     hrs, mins = divmod(mins, 60)
     return f"{hrs} sa {mins:02d} dk"
+
+
+def shorten(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
