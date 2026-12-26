@@ -11,7 +11,7 @@ from src import theme
 from src.hand_panel import tool_image
 from src.handheld import TransactionMode
 from src.models import BorrowRecord, TrackedItemStatus
-from src.palette import BG, HOVER, LINE, MUTED, RAISED, TEXT, WARN, format_duration
+from src.palette import BG, HOVER, LINE, MUTED, RAISED, TEXT, WARN, format_duration, shorten
 from src.tool_catalog import display_name
 
 DIRECTION_LABELS: Dict[TransactionMode, str] = {
@@ -32,10 +32,6 @@ def unit_text(status: TrackedItemStatus, now: datetime, late: int = 0) -> str:
         return f"{len(out)} / {stock} dışarıda, " + (f"{late} gecikti, " if late else "") + since
     who = out[0].borrower
     return f"{'Gecikti' if late else 'Dışarıda'}, {since}" + (f", {shorten(who, 13)}" if who else "")
-
-
-def shorten(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
 class DirectionBar(ctk.CTkFrame):

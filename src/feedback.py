@@ -21,7 +21,7 @@ import cv2
 import numpy as np
 
 from src.detectors.tool_classifier import crop_square
-from src.handheld import HandheldSession, HandPhase
+from src.handheld import HandheldSession, HandPhase, HandView
 from src.models import ItemEvent
 from src.paths import resolve_path
 from src.tool_catalog import CLASS_NAMES
@@ -76,17 +76,18 @@ class Showing:
 class ShowingRecorder:
     """Follows the session and keeps close-ups, so that a later click can save the right pictures.
 
-    The click comes seconds after the fact: the tool may be lowered or another one be shown by then.
+    The click comes seconds after the fact: the tool may be lowered or other ones be shown by then.
     """
 
     MISSED_CONF = 0.3  # a place the first stage is this sure about, though it got no tool name
     MISSED_SEC = 3.0
+    KEPT_EVENTS = 8  # several tools can be logged at once, and any of them can be corrected
 
     def __init__(self) -> None:
-        self._current: Optional[Showing] = None
+        self._showings: Dict[int, Showing] = {}  # track id -> what was seen of that tool
+        self._events: Deque[Tuple[ItemEvent, Showing]] = deque(maxlen=self.KEPT_EVENTS)
         self._missed = Showing()
-        self._last: Tuple[Optional[ItemEvent], Optional[Showing]] = (None, None)
-        self._phase = HandPhase.EMPTY
+        self._view = HandView()
         self._now = 0.0
 
     def watch(
@@ -94,42 +95,44 @@ class ShowingRecorder:
         boxes: Sequence[Tuple[Box, float]], events: Sequence[ItemEvent], t: float,
     ) -> None:
         """Call once per analysed frame, after session.update()."""
-        view, self._now = session.view, t
-        idle = view.phase in (HandPhase.EMPTY, HandPhase.LEARNING)
-        if idle or events and self._phase == HandPhase.LOGGED:  # the second case: straight from one tool to the next
-            self._current = None
-        self._phase = view.phase
-        if idle:
-            places = [b for b, conf in boxes if conf >= self.MISSED_CONF and not session.rests_in_background(b)]
-            if len(places) == 1 and self._missed.due(t):
-                self._missed.add(close_up(frame, places[0], t))
-        elif view.bbox is not None and any(tuple(b) == tuple(view.bbox) for b, _ in boxes):
-            if self._current is None:
-                self._current = Showing()
-            if self._current.due(t):
-                self._current.add(close_up(frame, view.bbox, t, guesses_of(detections, view.bbox)))
-        if events:
-            self._last = (events[-1], self._current)
+        self._view, self._now = session.view, t
+        views = {v.track_id: v for v in session.views if v.track_id}
+        self._showings = {i: showing for i, showing in self._showings.items() if i in views}
+        for track_id, view in views.items():
+            if view.bbox is not None and any(tuple(b) == tuple(view.bbox) for b, _ in boxes):
+                showing = self._showings.setdefault(track_id, Showing())
+                if showing.due(t):
+                    showing.add(close_up(frame, view.bbox, t, guesses_of(detections, view.bbox)))
+        for event in events:
+            showing = next((self._showings.get(i) for i, view in views.items() if view.event is event), None)
+            self._events.append((event, showing or Showing()))  # goes on growing while the tool is in view
+
+        places = [
+            b for b, conf in boxes
+            if conf >= self.MISSED_CONF and not session.rests_in_background(b) and not session.follows(b)
+        ]
+        if len(places) == 1 and self._view.phase != HandPhase.LEARNING and self._missed.due(t):
+            self._missed.add(close_up(frame, places[0], t))
 
     def of_event(self, event: Optional[ItemEvent]) -> List[CloseUp]:
         """Views of the showing that led to this event."""
-        last, showing = self._last
-        return showing.best() if event is not None and last is event and showing else []
+        return next((showing.best() for known, showing in self._events if known is event and showing.views), [])
 
-    def of_question(self) -> List[CloseUp]:
-        """Views of the tool the app is asking about."""
-        return self._current.best() if self._current else []
+    def of_question(self, track_id: Optional[int] = None) -> List[CloseUp]:
+        """Views of a tool the app is asking about; without a number, of the one on the card."""
+        showing = self._showings.get(track_id or self._view.track_id)
+        return showing.best() if showing else []
 
     def in_view(self) -> List[CloseUp]:
         """Views of the tool that is held up right now and not logged yet, even if it was not recognised."""
-        if self._phase in (HandPhase.LOOKING, HandPhase.UNSURE):
+        if self._view.phase in (HandPhase.LOOKING, HandPhase.UNSURE):
             return self.of_question()
         recent = Showing(views=deque(v for v in self._missed.views if self._now - v.at <= self.MISSED_SEC))
-        return recent.best() if self._phase == HandPhase.EMPTY and recent.views else []
+        return recent.best() if recent.views else []
 
     def remember(self, event: ItemEvent, views: Sequence[CloseUp]) -> None:
         """Tie views to an event the user made by hand, in case that is corrected as well."""
-        self._last = (event, Showing(views=deque(views)))
+        self._events.append((event, Showing(views=deque(views))))
 
 
 def _sharpness(image: np.ndarray) -> float:

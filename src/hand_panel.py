@@ -11,11 +11,28 @@ from PIL import Image
 
 from src import theme
 from src.borrowers import fold
-from src.handheld import HandPhase, HandView
+from src.handheld import QUESTIONS, HandPhase, HandView
 from src.models import EventType, ItemEvent
-from src.palette import BUSY, LINE, MUTED, OK, OK_BG, OUT_BG, PANEL, TEXT, WARN, format_duration
+from src.palette import (
+    BUSY,
+    EVENT_STYLE,
+    LINE,
+    MUTED,
+    OK,
+    OK_BG,
+    OUT_BG,
+    PANEL,
+    RAISED,
+    TEXT,
+    WARN,
+    format_duration,
+    shorten,
+)
 from src.paths import resolve_path
 from src.tool_catalog import CLASS_NAMES, display_name
+from src.visualizer import hand_color
+
+MAX_CHIPS = 6  # tools listed side by side below the card
 
 
 @lru_cache(maxsize=256)
@@ -28,24 +45,61 @@ def tool_image(class_id: str, size: int) -> Optional[ctk.CTkImage]:
     return ctk.CTkImage(light_image=img, dark_image=img, size=(size, size))
 
 
+class _Chip(ctk.CTkFrame):
+    """One of several tools in view: picture, name and state. A click puts it on the card."""
+
+    def __init__(
+        self, parent: Any, track_id: int, class_id: str, state: str, color: str, chosen: bool, width: float,
+        on_select: Callable[[int], None],
+    ) -> None:
+        super().__init__(parent, height=46, fg_color=RAISED, corner_radius=8, border_width=2,
+                         border_color=color if chosen else RAISED)
+        self.grid_propagate(False)
+        self.grid_rowconfigure((0, 1), weight=1)
+        letters = int((width - 20) / 7)
+        parts: List[Any] = [self]
+        if width > 130:  # no room for a picture beside a readable name
+            picture = ctk.CTkLabel(self, text="", image=tool_image(class_id, 30), width=30)
+            picture.grid(row=0, column=0, rowspan=2, padx=(10, 0), pady=4)
+            letters = int((width - 56) / 7)
+            parts.append(picture)
+        name = theme.label(self, shorten(display_name(class_id), letters), 12, bold=True, height=16)
+        name.grid(row=0, column=1, sticky="sw", padx=(9, 6), pady=(5, 0))
+        about = theme.label(self, state, 12, color=color, height=16)
+        about.grid(row=1, column=1, sticky="nw", padx=(9, 6), pady=(0, 5))
+        parts += [name, about]
+        for part in parts:
+            part.configure(cursor="hand2")
+            part.bind("<Button-1>", lambda _e: on_select(track_id))
+
+
 class HandCard(ctk.CTkFrame):
-    """Large readable answer to "what am I holding?", with one-click corrections."""
+    """Large readable answer to "what am I holding?", with one-click corrections.
+
+    With several tools in view the card is about one of them and the row below lists all; a click there
+    brings another one onto the card. The callbacks get the number of the tool they are about.
+    """
 
     def __init__(
         self,
         parent: Any,
-        on_choose: Callable[[str], None],
-        on_undo: Callable[[], None],
-        on_correct: Callable[[], None],
-        on_other: Callable[[], None],
-        on_direction: Callable[[Optional[EventType]], None],
+        on_choose: Callable[[str, int], None],
+        on_undo: Callable[[Optional[ItemEvent]], None],
+        on_correct: Callable[[int, Optional[ItemEvent]], None],
+        on_other: Callable[[int], None],
+        on_direction: Callable[[Optional[EventType], int], None],
+        on_select: Callable[[int], None],
     ) -> None:
         super().__init__(parent, fg_color=PANEL, corner_radius=12)
         self._on_choose = on_choose
         self._on_other = on_other
         self._on_correct = on_correct
         self._on_direction = on_direction
+        self._on_select = on_select
         self._shown: tuple = ()
+        self._track_id = 0  # the tool the card is about
+        self._event: Optional[ItemEvent] = None  # and what was logged for it
+        self._chips_shown: tuple = ()
         self.grid_columnconfigure(1, weight=1)
 
         self.picture = ctk.CTkLabel(self, text="", width=112, height=112)
@@ -57,11 +111,15 @@ class HandCard(ctk.CTkFrame):
         self.bar = ctk.CTkProgressBar(self, height=5, corner_radius=3, fg_color=LINE, progress_color=BUSY)
 
         self.actions = ctk.CTkFrame(self, fg_color="transparent")
-        theme.button(self.actions, "Kaydı sil", on_undo, width=112).pack(pady=(0, 8))
-        theme.button(self.actions, "Yanlış alet", on_correct, width=112).pack()
+        theme.button(self.actions, "Kaydı sil", lambda: on_undo(self._event), width=112).pack(pady=(0, 8))
+        theme.button(self.actions, "Yanlış alet", self._correct, width=112).pack()
 
         self.choices = ctk.CTkFrame(self, fg_color="transparent")
+        self.chips = ctk.CTkFrame(self, fg_color="transparent")
         self.bind("<Configure>", lambda _e: self._wrap_text())
+
+    def _correct(self) -> None:
+        self._on_correct(self._track_id, self._event)
 
     def _wrap_text(self) -> None:
         """Long names break into two lines instead of running under the buttons."""
@@ -70,19 +128,60 @@ class HandCard(ctk.CTkFrame):
             lbl.configure(wraplength=max(160, int(room)))
 
     def show(
-        self, view: Optional[HandView], last: Optional[ItemEvent], running: bool, loading: bool, units: str = ""
+        self, view: Optional[HandView], last: Optional[ItemEvent], running: bool, loading: bool, units: str = "",
+        others: Sequence[HandView] = (),
     ) -> None:
         """Update the card; widgets are only touched when the content changes.
 
-        `units` is the stock state of the last logged tool, e.g. "2 / 4 dışarıda".
+        `units` is the stock state of the logged tool, e.g. "2 / 4 dışarıda". `others` is everything in view.
         """
         state = self._describe(view, last, running, loading, units)
         progress = state[-1]
-        if state[:-1] != self._shown[:-1]:
+        track_id = view.track_id if view is not None and running else 0
+        self._event = self.event_shown(view, last, running)
+        self._show_chips([v for v in others if v.track_id] if running else [], track_id)
+        if state[:-1] != self._shown[:-1] or track_id != self._track_id:
+            self._track_id = track_id
             self._apply(*state)
         elif progress != self._shown[-1] and progress is not None:
             self.bar.set(progress)
         self._shown = state
+
+    @staticmethod
+    def event_shown(view: Optional[HandView], last: Optional[ItemEvent], running: bool) -> Optional[ItemEvent]:
+        """The entry in the log that the card is about."""
+        return view.event if view is not None and running and view.phase == HandPhase.LOGGED else last
+
+    def _show_chips(self, views: Sequence[HandView], selected: int) -> None:
+        """One small button per tool in view, once there is more than one."""
+        waiting = {HandPhase.UNSURE: "Emin değilim", HandPhase.DIRECTION: "Yön?", HandPhase.LOOKING: "Bakıyorum"}
+        # With more tools than room, open questions and the newest ones stay
+        first = sorted(views, key=lambda v: (v.phase not in QUESTIONS, -v.track_id))[:MAX_CHIPS]
+        chips = []
+        for view in views if len(views) > 1 else ():
+            if view not in first:
+                continue
+            state = waiting.get(view.phase)
+            if state is None:
+                state = EVENT_STYLE[view.event.event_type][1] if view.event is not None else "Kayıt yok"
+            chips.append((view.track_id, view.class_id or "", state, hand_color(view), view.track_id == selected))
+        if tuple(chips) == self._chips_shown:
+            return
+        self._chips_shown = tuple(chips)
+        for child in self.chips.winfo_children():
+            child.destroy()
+        columns = max(3, len(chips))  # two chips do not have to fill the whole row
+        room = self.winfo_width() / theme.window_scale(self) if self.winfo_width() > 1 else 700
+        width = (room - 22) / columns - 6
+        for column in range(MAX_CHIPS):
+            used = column < columns
+            self.chips.grid_columnconfigure(column, weight=int(used), uniform="chip" if used else "")
+        for column, chip in enumerate(chips):
+            _Chip(self.chips, *chip, width, self._on_select).grid(row=0, column=column, sticky="ew", padx=(0, 6))
+        if chips:
+            self.chips.grid(row=3, column=0, columnspan=3, sticky="ew", padx=(14, 8), pady=(0, 12))
+        else:
+            self.chips.grid_remove()
 
     @staticmethod
     def _describe(
@@ -114,7 +213,7 @@ class HandCard(ctk.CTkFrame):
         if view.phase == HandPhase.LEARNING:
             return plain("Arka plan öğreniliyor", "Bir an için elinizde alet tutmayın.", round(view.progress, 2))
         if view.phase == HandPhase.UNSURE:
-            return ("", "Emin değilim", TEXT, "Aleti biraz çevirin ya da doğrusunu seçin.", MUTED, PANEL,
+            return ("", "Emin değilim", TEXT, view.message or "Aleti biraz çevirin ya da doğrusunu seçin.", MUTED, PANEL,
                     (*(("choose", c) for c in view.choices), ("other", "Başka")), False, None)
         if view.phase == HandPhase.DIRECTION and view.class_id:
             buttons = [("direction", kind.value) for kind in view.directions]
@@ -165,15 +264,15 @@ class HandCard(ctk.CTkFrame):
 
     def _add_button(self, kind: str, value: str) -> None:
         if kind == "choose":
-            button = theme.button(self.choices, display_name(value), lambda: self._on_choose(value), height=44)
+            button = theme.button(self.choices, display_name(value), lambda: self._on_choose(value, self._track_id), height=44)
             button.configure(image=tool_image(value, 34), compound="left")
         elif kind == "direction":
             event = EventType(value) if value else None
             text = {EventType.TAKEN: "Alındı", EventType.RETURNED: "Geri kondu", None: "Kaydetme"}[event]
             style = "primary" if event is not None else "secondary"
-            button = theme.button(self.choices, text, lambda: self._on_direction(event), style, height=44, width=100)
+            button = theme.button(self.choices, text, lambda: self._on_direction(event, self._track_id), style, height=44, width=100)
         else:
-            command = self._on_correct if kind == "correct" else self._on_other
+            command = self._correct if kind == "correct" else lambda: self._on_other(self._track_id)
             button = theme.button(self.choices, value, command, height=44, width=80)
         button.pack(side="left", padx=(0, 8))
 
